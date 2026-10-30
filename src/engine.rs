@@ -124,11 +124,82 @@ pub struct BatchReport {
     pub results: Vec<BatchResult>,
 }
 
+/// Report for `--scrub`: metadata removed from the document.
+#[derive(Debug, Serialize)]
+pub struct ScrubReport {
+    pub status: &'static str,
+    pub operation: &'static str,
+    pub source_file: String,
+    pub output_file: String,
+    pub pages: u32,
+    /// Trailer keys that were present and removed (e.g. `["Info"]`).
+    pub removed: Vec<&'static str>,
+}
+
+/// One bookmark (outline item) in `--toc` output.
+#[derive(Debug, Clone, Serialize)]
+pub struct TocEntry {
+    pub title: String,
+    /// 1-based page number when the bookmark's destination could be resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+}
+
+/// Report for `--toc`: the document's bookmark tree, in reading order.
+#[derive(Debug, Serialize)]
+pub struct TocReport {
+    pub status: &'static str,
+    pub operation: &'static str,
+    pub source_file: String,
+    pub pages: u32,
+    pub entries: Vec<TocEntry>,
+}
+
+/// Report for `--to-docx` / `--to-xlsx` / `--to-html` / `--to-txt`.
+#[derive(Debug, Serialize)]
+pub struct ConvertReport {
+    pub status: &'static str,
+    pub operation: &'static str,
+    pub source_file: String,
+    /// One of `docx` | `xlsx` | `html` | `txt`.
+    pub target: &'static str,
+    pub output_file: String,
+    pub pages: u32,
+    pub characters: u32,
+}
+
 /// Inclusive 1-based page range: `start..=end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     pub start: u32,
     pub end: u32,
+}
+
+/// Parse a page spec with `even`/`odd` keywords or explicit ranges.
+///
+/// `even` selects every even-numbered page, `odd` every odd one (both need
+/// the document's page count, which is why this helper takes it). Anything
+/// else is a plain range spec like `1-3,5` — see [`parse_ranges`].
+pub fn expand_ranges(spec: &str, total_pages: usize) -> AppResult<Vec<Range>> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "even" | "odd" => {
+            let want_even = spec.trim().eq_ignore_ascii_case("even");
+            let mut out: Vec<Range> = Vec::new();
+            for n in 1..=total_pages as u32 {
+                if (n % 2 == 0) == want_even {
+                    out.push(Range { start: n, end: n });
+                }
+            }
+            if out.is_empty() {
+                return Err(AppError::PageRange(format!(
+                    "no {} pages in a {total_pages}-page document",
+                    spec.trim().to_ascii_lowercase()
+                )));
+            }
+            Ok(out)
+        }
+        other => parse_ranges(other),
+    }
 }
 
 /// Parse a spec like `1-3,5,7-9` into inclusive ranges.
@@ -186,9 +257,44 @@ enum ImagePayload {
 const MAX_IMAGE_STREAM: usize = 64 * 1024 * 1024;
 
 /// Sandboxed engine: every file access is pinned under `root`.
+///
+/// *Reading* inputs is additionally allowed from the machine's standard
+/// user folders (Downloads / Desktop / Documents) so the TUI can queue real
+/// files from outside the workspace. *Writing* is always pinned under
+/// `root` — the managed `originals/` and `output/` folders.
 #[derive(Debug, Clone)]
 pub struct Engine {
     root: PathBuf,
+    trusted_read_roots: Vec<PathBuf>,
+}
+
+/// Standard user folders the app may READ from (never write to).
+fn standard_read_roots() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    else {
+        return Vec::new();
+    };
+    ["Downloads", "Desktop", "Documents"]
+        .into_iter()
+        .map(|name| home.join(name))
+        .filter(|dir| dir.is_dir())
+        .collect()
+}
+
+/// On Windows, `std::fs::canonicalize` returns verbatim `\\?\`-prefixed
+/// paths while USERPROFILE-derived trusted roots are not prefixed — strip
+/// the prefix so containment checks compare the same forms. Verbatim UNC
+/// paths (`\\?\UNC\share\…`) become `\\share\…`.
+fn strip_verbatim_prefix(p: &Path) -> String {
+    let s = p.as_os_str().to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!("\\\\{rest}");
+    }
+    s.strip_prefix(r"\\?\")
+        .map(str::to_string)
+        .unwrap_or(s)
 }
 
 impl Engine {
@@ -196,7 +302,10 @@ impl Engine {
     pub fn new(workspace: &Path) -> AppResult<Self> {
         let root = fs::canonicalize(workspace)
             .map_err(|e| AppError::Workspace(workspace.display().to_string(), e))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            trusted_read_roots: standard_read_roots(),
+        })
     }
 
     #[allow(dead_code)] // part of the engine API; exercised by tests
@@ -204,13 +313,34 @@ impl Engine {
         &self.root
     }
 
+    /// Extra read-only roots (Downloads / Desktop / Documents) accepted by
+    /// [`resolve`]. Writes still require [`resolve_destination`] (root only).
+    #[allow(dead_code)] // part of the engine API; exercised by tests
+    pub fn trusted_read_roots(&self) -> &[PathBuf] {
+        &self.trusted_read_roots
+    }
+
+    fn is_allowed_read(&self, canonical: &Path) -> bool {
+        if canonical.starts_with(&self.root) {
+            return true;
+        }
+        // Canonical paths may carry a verbatim `\\?\` prefix that the
+        // trusted roots don't, so compare the stripped form instead.
+        let stripped = strip_verbatim_prefix(canonical);
+        let stripped_path = Path::new(&stripped);
+        self.trusted_read_roots
+            .iter()
+            .any(|t| stripped_path.starts_with(t))
+    }
+
     /// Resolve an untrusted path and pin it inside the sandbox.
     ///
     /// Canonicalization resolves `..` segments and symlinks; the
-    /// `starts_with(root)` check then guarantees the result cannot point
-    /// anywhere the user did not designate as the workspace. Use for files
-    /// that already exist (inputs). For destinations we create ourselves,
-    /// use `resolve_destination`.
+    /// `starts_with` check then guarantees the result cannot point anywhere
+    /// the user did not designate. Inputs may live in the workspace root or
+    /// in the standard read-only user folders (Downloads / Desktop /
+    /// Documents). Use for files that already exist. For destinations we
+    /// create ourselves, use `resolve_destination` (workspace root only).
     pub fn resolve(&self, untrusted: &Path) -> AppResult<PathBuf> {
         let candidate = if untrusted.is_absolute() {
             untrusted.to_path_buf()
@@ -218,11 +348,11 @@ impl Engine {
             self.root.join(untrusted)
         };
         let canonical = fs::canonicalize(&candidate).map_err(|_| AppError::PathEscape {
-            given: candidate.display().to_string(),
+            given: strip_verbatim_prefix(&candidate),
         })?;
-        if !canonical.starts_with(&self.root) {
+        if !self.is_allowed_read(&canonical) {
             return Err(AppError::PathEscape {
-                given: candidate.display().to_string(),
+                given: strip_verbatim_prefix(&candidate),
             });
         }
         Ok(canonical)
@@ -243,24 +373,87 @@ impl Engine {
         let name = candidate
             .file_name()
             .ok_or_else(|| AppError::PathEscape {
-                given: candidate.display().to_string(),
+                given: strip_verbatim_prefix(&candidate),
             })?;
         let parent = candidate
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| AppError::PathEscape {
-                given: candidate.display().to_string(),
+                given: strip_verbatim_prefix(&candidate),
             })?
             .to_path_buf();
         let canonical_parent = fs::canonicalize(&parent).map_err(|_| AppError::PathEscape {
-            given: candidate.display().to_string(),
+            given: strip_verbatim_prefix(&candidate),
         })?;
         if !canonical_parent.starts_with(&self.root) {
             return Err(AppError::PathEscape {
-                given: candidate.display().to_string(),
+                given: strip_verbatim_prefix(&candidate),
             });
         }
         Ok(canonical_parent.join(name))
+    }
+
+    /// The managed `originals/` folder: pre-edit copies of source files.
+    pub fn originals_dir(&self) -> PathBuf {
+        self.root.join("originals")
+    }
+
+    /// The managed `output/` folder: every written result.
+    pub fn output_dir(&self) -> PathBuf {
+        self.root.join("output")
+    }
+
+    /// Create both managed folders if missing. Idempotent.
+    pub fn prepare_workdirs(&self) -> AppResult<()> {
+        for dir in [self.originals_dir(), self.output_dir()] {
+            fs::create_dir_all(&dir)
+                .map_err(|e| AppError::Io(dir.display().to_string(), e))?;
+        }
+        Ok(())
+    }
+
+    /// Copy `sources` into `originals/` before any edit touches them, so a
+    /// mistake is always recoverable. Files already inside `originals/`
+    /// (or anywhere under the root with the same path) are skipped.
+    /// Returns the names actually copied.
+    pub fn archive_originals(&self, sources: &[PathBuf]) -> AppResult<Vec<String>> {
+        self.prepare_workdirs()?;
+        let dest = self.originals_dir();
+        let mut copied: Vec<String> = Vec::new();
+        for source in sources {
+            let src = self.resolve(source)?;
+            if src.starts_with(&dest) {
+                continue; // already an archived copy
+            }
+            let Some(name) = src.file_name().map(|n| n.to_os_string()) else {
+                continue;
+            };
+            let (stem, ext) = match name.as_os_str().to_str() {
+                Some(s) => match s.rsplit_once('.') {
+                    Some((a, b)) => (a.to_string(), Some(format!(".{b}"))),
+                    None => (s.to_string(), None),
+                },
+                None => (format!("{:?}", name), None),
+            };
+            let mut candidate = dest.join(&name);
+            let ext_str = ext.as_deref().unwrap_or("");
+            let mut n = 2u32;
+            while candidate.exists() && n < 1000 {
+                candidate = dest.join(format!("{stem}_{n}{ext_str}"));
+                n += 1;
+            }
+            fs::copy(&src, &candidate)
+                .map_err(|e| AppError::Io(candidate.display().to_string(), e))?;
+            copied.push(candidate.file_name().unwrap().to_string_lossy().into_owned());
+        }
+        Ok(copied)
+    }
+
+    /// Default result location: `output/<stem>_<suffix><ext>` (e.g.
+    /// `output/report_compressed.pdf`).
+    pub fn suffixed_output(&self, source_stem: &str, suffix: &str, ext: &str) -> PathBuf {
+        self.output_dir()
+            .join(format!("{source_stem}_{suffix}.{ext}"))
     }
 
     fn load_pdf(&self, path: &Path) -> AppResult<Document> {
@@ -342,11 +535,13 @@ impl Engine {
     pub fn split(
         &self,
         input: &Path,
-        ranges: &[Range],
+        ranges_spec: &str,
         output: &Path,
     ) -> AppResult<OperationReport> {
         let src = self.load_pdf(input)?;
-        let selected = Self::select_pages(&src, ranges)?;
+        let total = src.get_pages().len();
+        let ranges = expand_ranges(ranges_spec, total)?;
+        let selected = Self::select_pages(&src, &ranges)?;
         if selected.is_empty() {
             return Err(AppError::Operation("no pages matched the range spec".into()));
         }
@@ -370,13 +565,13 @@ impl Engine {
         ranges_spec: &str,
         output: &Path,
     ) -> AppResult<OperationReport> {
-        let ranges = parse_ranges(ranges_spec)?;
         let src = self.load_pdf(input)?;
         let pages_map = src.get_pages();
         let total = pages_map.len() as u32;
         if total == 0 {
             return Err(AppError::Operation("document contains no pages".into()));
         }
+        let ranges = expand_ranges(ranges_spec, total as usize)?;
 
         let mut drop: HashSet<u32> = HashSet::new();
         for r in &ranges {
@@ -430,13 +625,13 @@ impl Engine {
                 )))
             }
         }
-        let ranges = parse_ranges(ranges_spec)?;
         let mut src = self.load_pdf(input)?;
         let pages_map = src.get_pages();
         let total = pages_map.len() as u32;
         if total == 0 {
             return Err(AppError::Operation("document contains no pages".into()));
         }
+        let ranges = expand_ranges(ranges_spec, total as usize)?;
 
         let mut rotated = 0u32;
         for r in &ranges {
@@ -682,7 +877,7 @@ impl Engine {
         let nums: Vec<u32> = match page_spec {
             None => (1..=total).collect(),
             Some(spec) => {
-                let ranges = parse_ranges(spec)?;
+                let ranges = expand_ranges(spec, total as usize)?;
                 let mut nums = Vec::new();
                 for r in &ranges {
                     if r.start > total {
@@ -1283,6 +1478,168 @@ impl Engine {
         })
     }
 
+    /// Remove document metadata (the `/Info` dictionary, which also carries
+    /// XMP packages in most generators) so a shared copy stops leaking
+    /// author / tool / edit-history strings.
+    pub fn scrub(&self, input: &Path, output: &Path) -> AppResult<ScrubReport> {
+        let resolved = self.resolve(input)?;
+        let mut doc = Document::load(&resolved).map_err(|e| AppError::Pdf(e.to_string()))?;
+        let mut removed: Vec<&'static str> = Vec::new();
+
+        if doc.trailer.get(b"Info").is_ok() {
+            if let Ok(info_ref) = doc
+                .trailer
+                .get(b"Info")
+                .and_then(lopdf::Object::as_reference)
+            {
+                doc.objects.remove(&info_ref);
+            }
+            doc.trailer.remove(b"Info");
+            removed.push("Info");
+        }
+        // XMP packages stored outside /Info surface as streams whose dict
+        // names them — drop those too.
+        let xmp_ids: Vec<lopdf::ObjectId> = doc
+            .objects
+            .iter()
+            .filter(|(_, o)| {
+                o.as_stream()
+                    .is_ok_and(|s| s.dict.has(b"XMP") || s.dict.has(b"Metadata"))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if !xmp_ids.is_empty() {
+            for id in xmp_ids {
+                doc.objects.remove(&id);
+            }
+            removed.push("XMP");
+        }
+
+        let written = self.save_pdf(&mut doc, output)?;
+        Ok(ScrubReport {
+            status: "success",
+            operation: "scrub",
+            source_file: display_path(&resolved),
+            output_file: display_path(&written),
+            pages: doc.get_pages().len() as u32,
+            removed,
+        })
+    }
+
+    /// Flatten the document's bookmark (outline) tree into reading order,
+    /// resolving page numbers where the destination points at a page.
+    pub fn toc(&self, input: &Path) -> AppResult<TocReport> {
+        let resolved = self.resolve(input)?;
+        let doc = Document::load(&resolved).map_err(|e| AppError::Pdf(e.to_string()))?;
+        let pages = doc.get_pages();
+        let total = pages.len() as u32;
+
+        // Page object id → 1-based position.
+        let page_pos: std::collections::BTreeMap<lopdf::ObjectId, u32> = pages
+            .iter()
+            .map(|(&pos, &id)| (id, pos))
+            .collect();
+
+        let mut entries: Vec<TocEntry> = Vec::new();
+        if let Ok(catalog) = doc.catalog() {
+            if let Ok(outlines) = catalog.get(b"Outlines").and_then(lopdf::Object::as_reference)
+            {
+                let first = doc
+                    .get_dictionary(outlines)
+                    .ok()
+                    .and_then(|d| d.get(b"First").and_then(lopdf::Object::as_reference).ok());
+                if let Some(root_item) = first {
+                    let dests = catalog.get(b"Dests").ok().cloned();
+                    let mut visited: std::collections::HashSet<lopdf::ObjectId> =
+                        Default::default();
+                    walk_outline(&doc, root_item, &page_pos, &mut entries, &mut visited, &dests);
+                }
+            }
+        }
+
+        Ok(TocReport {
+            status: "success",
+            operation: "toc",
+            source_file: display_path(&resolved),
+            pages: total,
+            entries,
+        })
+    }
+
+    /// Convert the document's text layer into another offline format:
+    ///
+    /// * `txt` — the extracted text, page by page;
+    /// * `html` — one self-contained .html file with a page section each;
+    /// * `docx` — a minimal Office Open XML .docx (one paragraph per line);
+    /// * `xlsx` — a minimal Office Open XML .xlsx (one sheet per page).
+    ///
+    /// All four are text-based: layout is not preserved, and the Office
+    /// files are the smallest valid packages Word/Excel will open.
+    pub fn convert(
+        &self,
+        input: &Path,
+        target: &str,
+        output: Option<&Path>,
+    ) -> AppResult<ConvertReport> {
+        let target = target.trim().to_ascii_lowercase();
+        let target_static: &'static str = match target.as_str() {
+            "docx" => "docx",
+            "xlsx" => "xlsx",
+            "html" => "html",
+            "txt" => "txt",
+            other => {
+                return Err(AppError::Operation(format!(
+                    "unsupported convert target '{other}' (use docx, xlsx, html, or txt)"
+                )))
+            }
+        };
+        let resolved = self.resolve(input)?;
+        let doc = Document::load(&resolved).map_err(|e| AppError::Pdf(e.to_string()))?;
+        let total = doc.get_pages().len() as u32;
+        if total == 0 {
+            return Err(AppError::Operation("document contains no pages".into()));
+        }
+
+        // Bounded so a decompression-bomb content stream can't exhaust memory.
+        const MAX_CONVERT_BYTES: usize = 4 * 1024 * 1024;
+        let page_nums: Vec<u32> = (1..=total).collect();
+        let all_text = doc
+            .extract_text_with_limit(&page_nums, MAX_CONVERT_BYTES)
+            .map_err(|e| AppError::Operation(format!("text extraction failed: {e}")))?;
+        let characters = u32::try_from(all_text.chars().count()).unwrap_or(u32::MAX);
+
+        let stem = resolved
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("converted");
+        let written = match output {
+            Some(dest) => self.resolve_destination(dest)?,
+            None => self.prepare_workdirs().and_then(|_| {
+                Ok(self.output_dir().join(format!("{stem}.{target_static}")))
+            })?,
+        };
+
+        let body = match target_static {
+            "txt" => build_txt(&doc, &page_nums, MAX_CONVERT_BYTES),
+            "html" => build_html(stem, &doc, &page_nums, MAX_CONVERT_BYTES),
+            "docx" => build_docx(stem, &all_text),
+            "xlsx" => build_xlsx(stem, &doc, total, MAX_CONVERT_BYTES),
+            _ => unreachable!("validated above"),
+        };
+        fs::write(&written, &body)
+            .map_err(|e| AppError::Io(display_path(&written), e))?;
+
+        Ok(ConvertReport {
+            status: "success",
+            operation: "convert",
+            source_file: display_path(&resolved),
+            target: target_static,
+            output_file: display_path(&written),
+            pages: total,
+            characters,
+        })
+    }
+
     // ---- small builders shared by watermark / page-numbers / from-images ----
 
     fn font_object() -> Dictionary {
@@ -1684,6 +2041,416 @@ fn make_file_id(source: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+// ---------------------------------------------------------------------------
+// Convert helpers: outline walking + minimal Office/text builders.
+// ---------------------------------------------------------------------------
+
+/// Visit outline items depth-first: an item's children come before its
+/// sibling, which is how PDF readers order the bookmark pane.
+fn walk_outline(
+    doc: &lopdf::Document,
+    item: lopdf::ObjectId,
+    page_pos: &std::collections::BTreeMap<lopdf::ObjectId, u32>,
+    entries: &mut Vec<TocEntry>,
+    visited: &mut std::collections::HashSet<lopdf::ObjectId>,
+    dests: &Option<lopdf::Object>,
+) {
+    // Cycle guard: outlines should be trees, but hostile files may not be.
+    if !visited.insert(item) || entries.len() >= 5000 {
+        return;
+    }
+    let Ok(dict) = doc.get_dictionary(item) else {
+        return;
+    };
+    let title = dict
+        .get(b"Title")
+        .map(|o| {
+            let r = match o {
+                lopdf::Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
+                lopdf::Object::String(s, _) => Some(String::from_utf8_lossy(s).into_owned()),
+                _ => None,
+            };
+            r.unwrap_or_else(|| "(untitled)".to_string())
+        })
+        .unwrap_or("(untitled)".into());
+    let page = outline_page(doc, dict, page_pos, dests);
+    entries.push(TocEntry {
+        title,
+        page,
+    });
+    // Children first (pre-order), then the sibling.
+    if let Ok(first_child) = dict.get(b"First").and_then(lopdf::Object::as_reference) {
+        walk_outline(doc, first_child, page_pos, entries, visited, dests);
+    }
+    if let Ok(next) = dict.get(b"Next").and_then(lopdf::Object::as_reference) {
+        walk_outline(doc, next, page_pos, entries, visited, dests);
+    }
+}
+
+/// Resolve an outline item's `/Dest` (or `/A` action) to a 1-based page
+/// number. Named destinations are looked up in the catalog's `/Dests`.
+fn outline_page(
+    doc: &lopdf::Document,
+    dict: &lopdf::Dictionary,
+    page_pos: &std::collections::BTreeMap<lopdf::ObjectId, u32>,
+    dests: &Option<lopdf::Object>,
+) -> Option<u32> {
+    use lopdf::Object::*;
+    let dest = match dict.get(b"Dest") {
+        Ok(d) => Some(d.clone()),
+        Err(_) => dict
+            .get(b"A")
+            .ok()
+            .and_then(|a| a.as_dict().ok().cloned())
+            .and_then(|a| a.get(b"D").ok().cloned()),
+    };
+    let Some(dest) = dest else {
+        return None;
+    };
+    match dest {
+        Name(name) => {
+            // Named destination: /Dests is a dictionary (or the named entry
+            // can be an indirect reference to one).
+            dests.as_ref()?
+                .as_dict()
+                .ok()
+                .and_then(|d| d.get(&name).ok())
+                .and_then(|inner| match inner {
+                    Array(a) => dest_array_page(doc, &a, page_pos),
+                    Reference(r) => doc.get_object(*r).ok().and_then(|o| match o {
+                        Array(a) => dest_array_page(doc, &a, page_pos),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+        }
+        Array(a) => dest_array_page(doc, &a, page_pos),
+        Reference(r) => doc.get_object(r).ok().and_then(|o| match o {
+            Array(a) => dest_array_page(doc, &a, page_pos),
+            Name(n) => outline_page_for_name(doc, &n, page_pos, dests),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn outline_page_for_name(
+    doc: &lopdf::Document,
+    name: &[u8],
+    page_pos: &std::collections::BTreeMap<lopdf::ObjectId, u32>,
+    dests: &Option<lopdf::Object>,
+) -> Option<u32> {
+    use lopdf::Object::*;
+    let dict = dests.as_ref()?.as_dict().ok()?;
+    dict.get(name)
+        .ok()
+        .and_then(|o| match o {
+            Array(a) => dest_array_page(doc, &a, page_pos),
+            Reference(r) => doc.get_object(*r).ok().and_then(|o| match o {
+                Array(a) => dest_array_page(doc, &a, page_pos),
+                _ => None,
+            }),
+            _ => None,
+        })
+}
+
+/// A destination array's first element is the page object reference.
+fn dest_array_page(
+    doc: &lopdf::Document,
+    arr: &[lopdf::Object],
+    page_pos: &std::collections::BTreeMap<lopdf::ObjectId, u32>,
+) -> Option<u32> {
+    use lopdf::Object::*;
+    let first = arr.first()?;
+    match first {
+        Reference(id) => page_pos.get(id).copied(),
+        _ => None,
+    }
+    .or_else(|| {
+        // Some writers point at the page's position as a bare integer.
+        first.as_i64().ok().and_then(|n| u32::try_from(n).ok())
+    })
+    .filter(|_| doc.get_pages().len() > 0)
+}
+
+/// Extract per-page text (bounded) for the plain-text and HTML targets.
+fn build_txt(
+    doc: &lopdf::Document,
+    page_nums: &[u32],
+    limit: usize,
+) -> std::vec::Vec<u8> {
+    doc.extract_text_with_limit(page_nums, limit)
+        .unwrap_or_default()
+        .into_bytes()
+}
+
+/// One self-contained .html file: a section per page, layout not preserved.
+fn build_html(
+    stem: &str,
+    doc: &lopdf::Document,
+    page_nums: &[u32],
+    limit: usize,
+) -> Vec<u8> {
+    let sections = page_nums
+        .iter()
+        .map(|&n| {
+            let text = doc
+                .extract_text_with_limit(&[n], limit)
+                .unwrap_or_default();
+            format!(
+                "<section>\n<h2>Page {n}</h2>\n<pre>{}</pre>\n</section>\n",
+                xml_escape(&text)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\n<title>{title}</title>\n<style>\nbody{{font-family:sans-serif;max-width:80ch;margin:2rem auto;padding:0 1rem}}\npre{{white-space:pre-wrap;font-family:inherit;line-height:1.4}}\nh2{{margin-top:2rem;border-bottom:1px solid #ccc;padding-bottom:.2rem}}\n</style>\n</head><body>\n<h1>{title}</h1>\n{sections}</body></html>\n",
+        title = xml_escape(stem),
+    )
+    .into_bytes()
+}
+
+/// Minimal Office Open XML .docx: one paragraph per line of text. Written
+/// as a *stored* (uncompressed) zip so no compression dependency is needed.
+fn build_docx(_stem: &str, text: &str) -> Vec<u8> {
+    let paras: Vec<String> = text
+        .lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                "<w:p/>".to_string()
+            } else {
+                format!(
+                    "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+                    xml_escape(line)
+                )
+            }
+        })
+        .collect();
+    let body = paras.join("");
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
+    );
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let entries = [
+        ("[Content_Types].xml".to_string(), content_types.as_bytes().to_vec()),
+        (
+            "_rels/.rels".to_string(),
+            rels.as_bytes().to_vec(),
+        ),
+        ("word/document.xml".to_string(), document.into_bytes()),
+    ];
+    zip_store(&entries)
+}
+
+/// Minimal Office Open XML .xlsx: one worksheet per page (capped at 200
+/// pages; beyond that a single sheet with page separators).
+fn build_xlsx(stem: &str, doc: &lopdf::Document, total_pages: u32, limit: usize) -> Vec<u8> {
+    let _ = stem;
+    const MAX_SHEETS: u32 = 200;
+    let per_page = total_pages <= MAX_SHEETS;
+    let mut sheets: Vec<(String, String)> = Vec::new(); // (name, sheet_xml)
+
+    let sheet_body = |rows: &[(u32, String)]| -> String {
+        let cells: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (_, text))| {
+                let r = (i + 1) as u32;
+                if text.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<row r=\"{r}\"><c r=\"A{r}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c></row>",
+                        xml_escape(text)
+                    )
+                }
+            })
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{}</sheetData></worksheet>"#,
+            cells.join("")
+        )
+    };
+
+    if per_page {
+        for n in 1..=total_pages {
+            let text = doc.extract_text_with_limit(&[n], limit).unwrap_or_default();
+            let rows: Vec<(u32, String)> =
+                text.lines().map(|l| (n, l.to_string())).collect();
+            let name = format!("Page {n}");
+            sheets.push((name, sheet_body(&rows)));
+        }
+    } else {
+        // One sheet, pages separated by header rows, first 200 pages only.
+        let mut rows: Vec<(u32, String)> = Vec::new();
+        for n in 1..=(total_pages.min(MAX_SHEETS)) {
+            rows.push((0, format!("— Page {n} —")));
+            let text = doc.extract_text_with_limit(&[n], limit).unwrap_or_default();
+            for line in text.lines() {
+                rows.push((0, line.to_string()));
+            }
+        }
+        sheets.push(("Pages".to_string(), sheet_body(&rows)));
+    }
+
+    let n = sheets.len();
+    let content_types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>{}</Types>"#,
+        (1..=n)
+            .map(|i| format!(
+                "<Override PartName=\"/xl/worksheets/sheet{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+            ))
+            .collect::<Vec<_>>()
+            .join("")
+    );
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+    let workbook = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">{}</workbook>"#,
+        (1..=n)
+            .map(|i| {
+                format!(
+                    r#"<sheet name="{}" sheetId="{}" r:id="rId{}"/>"#,
+                    xml_escape(&sheets[i - 1].0),
+                    i,
+                    i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    );
+    let wb_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+        (1..=n)
+            .map(|i| {
+                format!(
+                    r#"<Relationship Id="rIdSheet{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    );
+    let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font/></fonts><fills count="1"><fill><patternFill patternType="none"/></patternFill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="1"><xf/></cellXfs></styleSheet>"#;
+
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("[Content_Types].xml".to_string(), content_types.into_bytes()),
+        (
+            "_rels/.rels".to_string(),
+            root_rels.as_bytes().to_vec(),
+        ),
+        ("xl/workbook.xml".to_string(), workbook.into_bytes()),
+        (
+            "xl/_rels/workbook.xml.rels".to_string(),
+            wb_rels.into_bytes(),
+        ),
+        ("xl/styles.xml".to_string(), styles.as_bytes().to_vec()),
+    ];
+    for (i, (_, xml)) in sheets.iter().enumerate() {
+        entries.push((
+            format!("xl/worksheets/sheet{}.xml", i + 1),
+            xml.as_bytes().to_vec(),
+        ));
+    }
+    zip_store(&entries)
+}
+
+/// XML escaping for the office builders.
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// CRC-32 (IEEE, reflected) — the zip format's integrity check.
+fn crc32(data: &[u8]) -> u32 {
+    const POLY: u32 = 0xEDB8_8320;
+    let mut table = [0u32; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                POLY ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *entry = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// Assemble a zip archive of *stored* (uncompressed) entries: local file
+/// headers, central directory, end-of-central-directory record. Word and
+/// Excel both accept uncompressed OOXML packages, so no deflate is needed
+/// and no dependency is pulled in.
+fn zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    // Fixed timestamp: 1980-01-01 00:00 — deterministic output.
+    const DOS_DATE: u16 = (1 << 9) | (1 << 5) | 1;
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    let mut offset = 0u32;
+    for (name, data) in entries {
+        let crc = crc32(data);
+        let name_bytes = name.as_bytes();
+        // Local file header.
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&DOS_DATE.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // comp size
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // unc size
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+        // Central directory entry.
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // method
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&DOS_DATE.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk #
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes()); // local header offset
+        central.extend_from_slice(name_bytes);
+        offset = out.len() as u32;
+    }
+    let central_start = out.len() as u32;
+    out.extend_from_slice(&central);
+    // End of central directory.
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk #
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk with central
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&central_start.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1747,7 +2514,7 @@ mod tests {
     fn split_reselects_single_page() {
         let (engine, files) = three_samples();
         let report = engine
-            .split(&files[0], &parse_ranges("1").unwrap(), std::path::Path::new("split.pdf"))
+            .split(&files[0], "1", std::path::Path::new("split.pdf"))
             .unwrap();
         assert_eq!(report.pages, 1);
         let loaded = Document::load(engine.root().join("split.pdf")).unwrap();
@@ -1758,7 +2525,7 @@ mod tests {
     fn split_rejects_out_of_bounds() {
         let (engine, files) = three_samples();
         let err = engine
-            .split(&files[0], &parse_ranges("4-9").unwrap(), std::path::Path::new("x.pdf"))
+            .split(&files[0], "4-9", std::path::Path::new("x.pdf"))
             .unwrap_err();
         assert!(matches!(err, AppError::PageRange(_)));
     }
@@ -2084,5 +2851,89 @@ mod tests {
         assert!(flagged.error.is_some());
         // The other three files still processed successfully.
         assert_eq!(report.processed, 3);
+    }
+
+    #[test]
+    fn expand_ranges_even_odd_selects_parity() {
+        assert_eq!(
+            expand_ranges("even", 5).unwrap(),
+            vec![
+                Range { start: 2, end: 2 },
+                Range { start: 4, end: 4 },
+            ]
+        );
+        assert_eq!(expand_ranges("odd", 5).unwrap().len(), 3);
+        // A one-page document has no even pages.
+        assert!(expand_ranges("even", 1).is_err());
+        // Plain specs pass through untouched.
+        assert_eq!(
+            expand_ranges("1-2,4", 5).unwrap(),
+            vec![Range { start: 1, end: 2 }, Range { start: 4, end: 4 }]
+        );
+    }
+
+    #[test]
+    fn scrub_strips_info_metadata() {
+        let (engine, src) = three_page_doc();
+        let pairs = vec![("Title".to_string(), "Q3 Report".to_string())];
+        engine.set_metadata(&src, &pairs, Path::new("meta.pdf")).unwrap();
+        let meta = engine.root().join("meta.pdf");
+        assert!(Document::load(&meta).unwrap().trailer.get(b"Info").is_ok());
+
+        let report = engine.scrub(&meta, Path::new("clean.pdf")).unwrap();
+        assert_eq!(report.pages, 3);
+        assert!(
+            report.removed.iter().any(|k| k.contains("Info")),
+            "removed: {:?}",
+            report.removed
+        );
+
+        let doc = Document::load(engine.root().join("clean.pdf")).unwrap();
+        assert!(doc.trailer.get(b"Info").is_err());
+        // The pages survive the scrub.
+        assert_eq!(doc.get_pages().len(), 3);
+    }
+
+    #[test]
+    fn toc_reports_pages_and_empty_bookmarks() {
+        let (engine, src) = three_page_doc();
+        let r = engine.toc(&src).unwrap();
+        assert_eq!(r.pages, 3);
+        assert!(r.entries.is_empty());
+    }
+
+    #[test]
+    fn trusted_read_roots_allow_user_folder_reads() {
+        let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+        else {
+            return;
+        };
+        let marker = Path::new(&home).join("Downloads").join("localpdf-trusted-marker.pdf");
+        if !marker.parent().unwrap().is_dir() {
+            return;
+        }
+        let engine = Engine::new(&temp_workspace("trusted")).unwrap();
+        fs::write(&marker, b"%PDF-1.4\n").unwrap();
+        let result = engine.resolve(&marker);
+        let _ = fs::remove_file(&marker);
+        assert!(result.is_ok(), "trusted-root read rejected: {result:?}");
+    }
+
+    #[test]
+    fn convert_txt_contains_page_text() {
+        let (engine, src) = three_page_doc();
+        let report = engine
+            .convert(&src, "txt", Some(Path::new("three.txt")))
+            .unwrap();
+        assert_eq!(report.target, "txt");
+        assert_eq!(report.pages, 3);
+        assert!(report.characters > 0);
+        let body = std::fs::read_to_string(engine.root().join("three.txt")).unwrap();
+        assert!(body.contains("Sample 1"), "text was: {body:?}");
+
+        // Unknown targets are refused before a byte is written.
+        let err = engine.convert(&src, "pdf", None).unwrap_err();
+        assert!(matches!(err, AppError::Operation(_)));
     }
 }

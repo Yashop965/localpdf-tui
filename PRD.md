@@ -90,7 +90,7 @@ context input line under it changes shape per op (range / degrees / order / text
 - **Encrypt / decrypt** (`--password`; lopdf encryption support is present in 0.46)
 - **Repair** — xref recovery for damaged files (lopdf `XrefRecovery` surfaced in JSON)
 - **Batch / watch** — `--json --watch in/ out/` glob-queue mode for agents
-- **Bookmark tree export/import** (lopdf `Toc`)
+- **Bookmark tree export/import** (export shipped in M4 via `--toc`; import parked)
 - **Form fill** — AcroForm field set + flatten
 - **Compare/diff** — page hash list, "which pages changed"
 - **Config** — `~/.localpdf.toml` (workspace, default levels, keymap)
@@ -169,8 +169,15 @@ order (`3,1,2`), text. Invalid input never executes; it flashes in the log.
   (JPEG pass-through + Flate→PNG), images→PDF (`from_images`), watermark,
   page numbers, metadata, compress `--level 0-9` + 20 tests (incl.
   headless TUI key-driven integration tests) + CLI smoke. TUI grew to 11 ops.
-- **M3:** to-png rasterization (pdfium/magick interop), encryption, repair,
-  watch/batch, config, release packaging.
+- **M3 — done (v0.4):** encrypt/decrypt (AES-128), repair (xref recovery +
+  clean re-save), batch op over a directory. to-png still parked (needs a
+  rasterizer: pdfium/magick interop).
+- **M4 — done (2026-10-30, v0.5):** scrub (/Info + XMP strip), toc
+  (bookmark-tree export), convert (offline text export: txt/docx/html/xlsx),
+  `even`/`odd` range keywords, trusted read roots (Downloads / Desktop /
+  Documents — reads only), managed `originals/` + `output/` folders with
+  auto-archive before every write, TUI worker jobs (spinner banner, keyboard
+  locked to quit keys while grinding) + 31 tests.
 
 ## 11. Class demo script (2 minutes)
 

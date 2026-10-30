@@ -123,6 +123,30 @@ struct Cli {
     #[arg(long)]
     repair: Option<PathBuf>,
 
+    /// Source document for metadata scrub (agent mode; strips /Info + XMP).
+    #[arg(long)]
+    scrub: Option<PathBuf>,
+
+    /// Source document for reading the bookmark tree (agent mode; read-only).
+    #[arg(long)]
+    toc: Option<PathBuf>,
+
+    /// Export the text layer to .docx (agent mode; minimal OOXML package).
+    #[arg(long)]
+    to_docx: Option<PathBuf>,
+
+    /// Export the text layer to .xlsx (agent mode; one sheet per page).
+    #[arg(long)]
+    to_xlsx: Option<PathBuf>,
+
+    /// Export one .html per page (agent mode).
+    #[arg(long)]
+    to_html: Option<PathBuf>,
+
+    /// Export the text layer to plain .txt (agent mode).
+    #[arg(long)]
+    to_txt: Option<PathBuf>,
+
     /// Directory of PDFs to run --op over, in sorted name order (agent mode).
     #[arg(long)]
     batch: Option<PathBuf>,
@@ -147,10 +171,14 @@ struct Cli {
 fn main() {
     let cli = Cli::parse();
 
-    let workspace = cli
-        .workspace
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace = match cli.workspace.clone() {
+        Some(w) => w,
+        None if cli.json => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        None => tui_workspace_root(),
+    };
+    if !cli.json {
+        let _ = std::fs::create_dir_all(&workspace);
+    }
     let engine = match Engine::new(&workspace) {
         Ok(e) => e,
         Err(e) => {
@@ -172,6 +200,25 @@ fn main() {
     }
 }
 
+/// TUI default root: CWD when the user starts from a real project folder;
+/// `Downloads/localpdf` (created on the fly) when CWD is a drive root or
+/// the home folder, so nobody ever boots into their bare profile.
+fn tui_workspace_root() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let at_root_or_home = cwd.components().count() <= 1
+        || home.as_ref().is_some_and(|h| cwd == *h);
+    if at_root_or_home {
+        let base = home.unwrap_or(cwd);
+        let w = base.join("Downloads").join("localpdf");
+        let _ = std::fs::create_dir_all(&w);
+        return w;
+    }
+    cwd
+}
+
 /// Agent-mode result shapes: write operations report a file, `info` reports
 /// document facts, extraction reports inline content. All serialize to a
 /// single stable JSON document.
@@ -183,19 +230,35 @@ enum AgentOutcome {
     Encrypt(engine::EncryptionReport),
     Repair(engine::RepairReport),
     Batch(engine::BatchReport),
+    Scrub(engine::ScrubReport),
+    Toc(engine::TocReport),
+    Convert(engine::ConvertReport),
 }
 
 /// Agent mode: one operation, one JSON document on stdout, status as exit code.
 fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
     let outcome: (&str, Result<AgentOutcome, AppError>) = if !cli.merge.is_empty() {
-        let output = default_output(cli, "merged.pdf");
-        ("merge", engine.merge(&cli.merge, &output).map(AgentOutcome::Op))
+        let output = if cli.output.is_some() {
+            Ok(cli.output.clone().unwrap())
+        } else {
+            engine
+                .prepare_workdirs()
+                .and_then(|_| engine.archive_originals(&cli.merge))
+                .map(|_| engine.output_dir().join("merged.pdf"))
+        };
+        (
+            "merge",
+            output.and_then(|out| engine.merge(&cli.merge, &out)).map(AgentOutcome::Op),
+        )
     } else if let Some(source) = &cli.rotate {
-        let output = default_output(cli, "rotated.pdf");
+        let output = managed_default(cli, engine, source, "rotated", "pdf");
         match (&cli.pages, cli.degrees) {
-            (Some(spec), Some(degrees)) => {
-                ("rotate", engine.rotate(source, spec, degrees, &output).map(AgentOutcome::Op))
-            }
+            (Some(spec), Some(degrees)) => (
+                "rotate",
+                output
+                    .and_then(|out| engine.rotate(source, spec, degrees, &out))
+                    .map(AgentOutcome::Op),
+            ),
             _ => (
                 "rotate",
                 Err(AppError::Operation(
@@ -204,41 +267,57 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
             ),
         }
     } else if let Some(source) = &cli.reorder {
-        let output = default_output(cli, "reordered.pdf");
+        let output = managed_default(cli, engine, source, "reordered", "pdf");
         match &cli.order {
-            Some(order) => ("reorder", engine.reorder(source, order, &output).map(AgentOutcome::Op)),
+            Some(order) => (
+                "reorder",
+                output
+                    .and_then(|out| engine.reorder(source, order, &out))
+                    .map(AgentOutcome::Op),
+            ),
             None => (
                 "reorder",
                 Err(AppError::Operation("--reorder requires --order <list, e.g. 3,1,2>".into())),
             ),
         }
     } else if let Some(source) = &cli.delete_pages {
-        let output = default_output(cli, "trimmed.pdf");
+        let output = managed_default(cli, engine, source, "trimmed", "pdf");
         match &cli.pages {
-            Some(spec) => {
-                ("delete", engine.delete_pages(source, spec, &output).map(AgentOutcome::Op))
-            }
+            Some(spec) => (
+                "delete",
+                output
+                    .and_then(|out| engine.delete_pages(source, spec, &out))
+                    .map(AgentOutcome::Op),
+            ),
             None => (
                 "delete",
                 Err(AppError::Operation("--delete-pages requires --pages <ranges>".into())),
             ),
         }
     } else if let Some(source) = &cli.watermark {
-        let output = default_output(cli, "watermarked.pdf");
+        let output = managed_default(cli, engine, source, "watermarked", "pdf");
         match &cli.text {
-            Some(t) if !t.trim().is_empty() => {
-                ("watermark", engine.watermark(source, t, &output).map(AgentOutcome::Op))
-            }
+            Some(t) if !t.trim().is_empty() => (
+                "watermark",
+                output
+                    .and_then(|out| engine.watermark(source, t, &out))
+                    .map(AgentOutcome::Op),
+            ),
             _ => (
                 "watermark",
                 Err(AppError::Operation("--watermark requires --text <string>".into())),
             ),
         }
     } else if let Some(source) = &cli.pagenum {
-        let output = default_output(cli, "numbered.pdf");
-        ("page-numbers", engine.page_numbers(source, &output).map(AgentOutcome::Op))
+        let output = managed_default(cli, engine, source, "numbered", "pdf");
+        (
+            "page-numbers",
+            output
+                .and_then(|out| engine.page_numbers(source, &out))
+                .map(AgentOutcome::Op),
+        )
     } else if let Some(source) = &cli.set_metadata {
-        let output = default_output(cli, "meta.pdf");
+        let output = managed_default(cli, engine, source, "meta", "pdf");
         if cli.meta.is_empty() {
             (
                 "metadata",
@@ -250,7 +329,7 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
             (
                 "metadata",
                 metadata_pairs(&cli.meta)
-                    .and_then(|pairs| engine.set_metadata(source, &pairs, &output))
+                    .and_then(|pairs| output.and_then(|out| engine.set_metadata(source, &pairs, &out)))
                     .map(AgentOutcome::Op),
             )
         }
@@ -270,14 +349,31 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
         ("extract-images", engine.extract_images(source, &out_dir).map(AgentOutcome::ExtractImages))
     } else if !cli.from_images.is_empty() {
         let refs: Vec<&Path> = cli.from_images.iter().map(PathBuf::as_path).collect();
-        let output = default_output(cli, "from-images.pdf");
-        ("from-images", engine.from_images(&refs, &output).map(AgentOutcome::Op))
+        let output = if cli.output.is_some() {
+            Ok(cli.output.clone().unwrap())
+        } else {
+            engine
+                .prepare_workdirs()
+                .and_then(|_| engine.archive_originals(&cli.from_images))
+                .map(|_| engine.output_dir().join("from-images.pdf"))
+        };
+        (
+            "from-images",
+            output
+                .and_then(|out| engine.from_images(&refs, &out))
+                .map(AgentOutcome::Op),
+        )
     } else if let Some(source) = &cli.compress {
-        let output = default_output(cli, "compressed.pdf");
+        let output = managed_default(cli, engine, source, "compressed", "pdf");
         let level = cli.level.unwrap_or(9);
-        ("compress", engine.compress(source, &output, level).map(AgentOutcome::Op))
+        (
+            "compress",
+            output
+                .and_then(|out| engine.compress(source, &out, level))
+                .map(AgentOutcome::Op),
+        )
     } else if let Some(source) = &cli.encrypt {
-        let output = default_output(cli, "encrypted.pdf");
+        let output = managed_default(cli, engine, source, "encrypted", "pdf");
         let user_pw = match &cli.password {
             Some(p) => p.clone(),
             None => return agent_error("encrypt", "--encrypt requires --password <string>"),
@@ -285,18 +381,48 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
         let owner_pw = cli.owner_password.clone().unwrap_or(user_pw.clone());
         (
             "encrypt",
-            engine.encrypt(source, &user_pw, &owner_pw, &output).map(AgentOutcome::Encrypt),
+            output
+                .and_then(|out| engine.encrypt(source, &user_pw, &owner_pw, &out))
+                .map(AgentOutcome::Encrypt),
         )
     } else if let Some(source) = &cli.decrypt {
-        let output = default_output(cli, "decrypted.pdf");
+        let output = managed_default(cli, engine, source, "decrypted", "pdf");
         let pw = match &cli.password {
             Some(p) => p.clone(),
             None => return agent_error("decrypt", "--decrypt requires --password <string>"),
         };
-        ("decrypt", engine.decrypt(source, &pw, &output).map(AgentOutcome::Encrypt))
+        (
+            "decrypt",
+            output
+                .and_then(|out| engine.decrypt(source, &pw, &out))
+                .map(AgentOutcome::Encrypt),
+        )
     } else if let Some(source) = &cli.repair {
-        let output = default_output(cli, "repaired.pdf");
-        ("repair", engine.repair(source, &output).map(AgentOutcome::Repair))
+        let output = managed_default(cli, engine, source, "repaired", "pdf");
+        (
+            "repair",
+            output
+                .and_then(|out| engine.repair(source, &out))
+                .map(AgentOutcome::Repair),
+        )
+    } else if let Some(source) = &cli.scrub {
+        let output = managed_default(cli, engine, source, "scrubbed", "pdf");
+        (
+            "scrub",
+            output
+                .and_then(|out| engine.scrub(source, &out))
+                .map(AgentOutcome::Scrub),
+        )
+    } else if let Some(source) = &cli.toc {
+        ("toc", engine.toc(source).map(AgentOutcome::Toc))
+    } else if let Some((source, target)) = convert_target(cli) {
+        let explicit = cli.output.clone();
+        (
+            "convert",
+            engine
+                .convert(source, target, explicit.as_deref())
+                .map(AgentOutcome::Convert),
+        )
     } else if let Some(dir) = &cli.batch {
         let op_name = match &cli.op {
             Some(o) => o.clone(),
@@ -343,6 +469,9 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
         Ok(AgentOutcome::ExtractText(report)) => print_json(&report),
         Ok(AgentOutcome::ExtractImages(report)) => print_json(&report),
         Ok(AgentOutcome::Encrypt(report)) => print_json(&report),
+        Ok(AgentOutcome::Scrub(report)) => print_json(&report),
+        Ok(AgentOutcome::Toc(report)) => print_json(&report),
+        Ok(AgentOutcome::Convert(report)) => print_json(&report),
         Ok(AgentOutcome::Repair(report)) => print_json(&report),
         Ok(AgentOutcome::Batch(report)) => print_json(&report),
         Err(e) => agent_error(operation, &e.to_string()),
@@ -382,14 +511,55 @@ fn default_output(cli: &Cli, fallback: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(fallback))
 }
 
+/// Managed destination for write ops: an explicit `--output` (sandbox-checked
+/// via `resolve_destination`), else `output/<stem>_<suffix>.<ext>` with the
+/// source archived into `originals/` first so a mistake is always recoverable.
+fn managed_default(
+    cli: &Cli,
+    engine: &Engine,
+    source: &Path,
+    suffix: &str,
+    ext: &str,
+) -> Result<PathBuf, AppError> {
+    if let Some(out) = &cli.output {
+        return engine.resolve_destination(out);
+    }
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    engine.prepare_workdirs()?;
+    let refs = vec![source.to_path_buf()];
+    engine.archive_originals(&refs)?;
+    Ok(engine.suffixed_output(&stem, suffix, ext))
+}
+
+/// Which `--to-*` conversion flag was passed, and its target name
+/// (`docx` wins when several are given — each flag implies its own op).
+fn convert_target(cli: &Cli) -> Option<(&Path, &'static str)> {
+    match (
+        cli.to_docx.as_deref(),
+        cli.to_xlsx.as_deref(),
+        cli.to_html.as_deref(),
+        cli.to_txt.as_deref(),
+    ) {
+        (Some(s), _, _, _) => Some((s, "docx")),
+        (None, Some(s), _, _) => Some((s, "xlsx")),
+        (None, None, Some(s), _) => Some((s, "html")),
+        (None, None, None, Some(s)) => Some((s, "txt")),
+        _ => None,
+    }
+}
+
 fn split_with_spec(
     engine: &Engine,
     source: &Path,
     spec: &str,
     output: &Path,
 ) -> Result<engine::OperationReport, AppError> {
-    let ranges = engine::parse_ranges(spec)?;
-    engine.split(source, &ranges, output)
+    // The engine takes the raw spec so `even` / `odd` work in agent mode too.
+    engine.split(source, spec, output)
 }
 
 /// Stable field order: status first, then operation-specific fields.

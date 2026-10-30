@@ -15,6 +15,18 @@ fn type_str(app: &mut tui::App, s: &str) {
     }
 }
 
+/// Operations run on a worker thread ([`tui::App::spawn_job`]); drain its
+/// finished results into the status log before asserting on files or logs.
+fn pump_done(app: &mut tui::App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app.job_info().is_some() && std::time::Instant::now() < deadline {
+        app.pump();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    app.pump();
+    assert!(app.job_info().is_none(), "job did not finish in time");
+}
+
 fn sample_workspace(name: &str) -> String {
     let dir = std::env::temp_dir().join(format!(
         "localpdf-tui-it-{name}-{}",
@@ -41,15 +53,16 @@ fn watermark_via_keys_produces_file() {
     }
     assert_eq!(app.ops_index, 6);
 
-    let target = std::path::Path::new(&dir).join("watermarked.pdf");
+    let target = std::path::Path::new(&dir).join("output").join("sample_1_watermarked.pdf");
 
-    // Empty text is refused…
+    // Empty text is refused synchronously (no job is spawned)…
     app.handle_key(key(KeyCode::Enter));
     assert!(!target.exists());
 
-    // …and the same keys again, with text, succeed.
+    // …and the same keys again, with text, succeed on the worker thread.
     type_str(&mut app, "DRAFT");
     app.handle_key(key(KeyCode::Enter));
+    pump_done(&mut app);
     assert!(target.exists());
 }
 
@@ -66,7 +79,11 @@ fn metadata_via_keys_writes_info_dict() {
     assert_eq!(app.ops_index, 8);
     type_str(&mut app, "Title=Hi");
     app.handle_key(key(KeyCode::Enter));
-    assert!(std::path::Path::new(&dir).join("meta.pdf").exists());
+    pump_done(&mut app);
+    assert!(std::path::Path::new(&dir)
+        .join("output")
+        .join("sample_1_meta.pdf")
+        .exists());
 }
 
 #[test]
@@ -81,6 +98,7 @@ fn extract_text_via_keys_reports_chars() {
     }
     assert_eq!(app.ops_index, 9);
     app.handle_key(key(KeyCode::Enter)); // no ranges = all pages
+    pump_done(&mut app);
     let last = app.log.iter().last().cloned().unwrap_or_default();
     assert!(last.contains("extracted"), "last log line was: {last}");
     let _ = std::fs::remove_dir_all(&dir);

@@ -7,12 +7,12 @@ fast Rust binary, with two frontends over the same engine:
 - a polished **TUI dashboard** for humans,
 - a deterministic **JSON CLI** for AI agents.
 
-## Features (v0.4)
+## Features (v0.5)
 
 | Operation | TUI | Agent mode |
 |---|---|---|
 | Merge PDFs | ✓ | `--json --merge a.pdf b.pdf` |
-| Split page ranges | ✓ | `--json --split in.pdf --pages 1-3,5` |
+| Split page ranges (`even` / `odd` keywords too) | ✓ | `--json --split in.pdf --pages 1-3,5` |
 | Compress (orphan drop + Flate) | ✓ | `--json --compress in.pdf [--level 0-9]` |
 | Rotate pages | ✓ | `--json --rotate in.pdf --pages 1,3-5 --degrees 90` |
 | Reorder pages | ✓ | `--json --reorder in.pdf --order 3,1,2` |
@@ -23,12 +23,20 @@ fast Rust binary, with two frontends over the same engine:
 | Edit metadata | ✓ | `--json --set-metadata in.pdf --meta "Title=Q3"` |
 | Extract text | ✓ | `--json --extract-text in.pdf [--pages 1-2]` |
 | Extract images | ✓ | `--json --extract-images in.pdf [--out-dir dir]` |
+| Scrub metadata (/Info + XMP) | ✓ | `--json --scrub in.pdf` |
+| Export bookmarks (TOC) | ✓ | `--json --toc in.pdf` |
+| Convert text → docx/xlsx/html/txt | ✓ | `--json --to-docx in.pdf` (or `--to-xlsx` / `--to-html` / `--to-txt`) |
 | Assemble images → PDF | agent | `--json --from-images a.png b.jpg` |
 | Encrypt (AES-128) | agent | `--json --encrypt in.pdf --password pw [--owner-password pw]` |
 | Decrypt | agent | `--json --decrypt in.pdf --password pw` |
 | Repair (xref recovery + clean re-save) | agent | `--json --repair damaged.pdf` |
 | Batch one op over a directory | agent | `--json --batch dir --op compress\|repair\|pagenum [--out-dir d]` |
 | Generate sample PDF | `[a]` key | `engine::generate_sample` (used by tests/demo) |
+
+Every write op first archives the source into `originals/` (deduplicated) and
+lands its result in `output/` — mistakes are always recoverable. `[f]`
+add-file accepts paths from the workspace **or** the trusted read roots
+(Downloads / Desktop / Documents); writes still stay pinned to the workspace.
 
 See [`PRD.md`](./PRD.md) for the full feature roadmap (compress, rotate,
 reorder, delete, extract text/images, watermark, encryption, batch mode…).
@@ -43,12 +51,18 @@ TUI keys:
 
 ```
 [a]      queue a freshly generated sample PDF
-[f]      add a real PDF from disk (type its path, [enter] to queue)
+[f]      add real PDFs from disk (type paths, `;`-separated; Downloads /
+         Desktop / Documents are trusted read roots)
 [←][→]   focus between File Queue / Operations
 [↑][↓]   move cursor
-[enter]  run the selected operation
-[q]/esc  quit
+[enter]  run the selected operation (runs in the background — a live
+         spinner banner tracks it, keyboard stays locked to quit keys)
+[q]/esc  quit (asked to confirm when the queue has work in it)
 ```
+
+While an operation runs, results appear in the status log as they finish.
+Every write op archives its source to `originals/` and writes results to
+`output/`.
 
 Agent mode (exactly one JSON document on stdout, status in the exit code):
 
@@ -57,9 +71,21 @@ Agent mode (exactly one JSON document on stdout, status in the exit code):
 localpdf-tui --json --merge a.pdf b.pdf c.pdf --output merged.pdf
 # → {"status":"success","operation":"merge","output_file":"...\\merged.pdf","pages":9}
 
-# split pages 1-3 and 5
+# split pages 1-3 and 5 (or use the keywords: --pages even / --pages odd)
 localpdf-tui --json --split big.pdf --pages 1-3,5 --output part.pdf
 # → {"status":"success","operation":"split","output_file":"...\\part.pdf","pages":4}
+
+# strip /Info + XMP metadata so a shared copy leaks nothing
+localpdf-tui --json --scrub big.pdf --output shared.pdf
+# → {"status":"success","operation":"scrub","output_file":"...\\shared.pdf","pages":42,"removed":["Info"]}
+
+# flatten the bookmark tree to JSON
+localpdf-tui --json --toc big.pdf
+# → {"status":"success","operation":"toc","pages":42,"entries":[{"title":"Intro","page":1},…]}
+
+# export the text layer offline: docx / xlsx / html / txt
+localpdf-tui --json --to-txt big.pdf
+# → {"status":"success","operation":"convert","target":"txt","output_file":"...\\big.txt","characters":41230}
 
 # rotate page 2 by 90°
 localpdf-tui --json --rotate big.pdf --pages 2 --degrees 90

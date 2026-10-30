@@ -25,6 +25,9 @@ fn op_color(i: usize) -> Color {
         7 => Color::Rgb(64, 196, 230), // page numbers — cyan
         8 => Color::Rgb(228, 108, 242), // metadata — magenta
         9 | 10 => Color::Rgb(108, 192, 151), // extract — teal
+        11 => Color::Rgb(125, 211, 252), // scrub — sky
+        12 => Color::Rgb(250, 204, 21), // toc — amber
+        13 => Color::Rgb(52, 211, 153), // convert — emerald
         _ => Color::White,
     }
 }
@@ -65,12 +68,12 @@ pub fn render(f: &mut Frame, app: &mut App) {
 }
 
 fn render_title(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let hint = "  [a] add sample · [f] add file · [←][→] focus · [↑][↓] move · [enter] run · [q] quit  ";
+    let hint = "  [a] sample · [f] add files (;) · [d] remove · [←][→] focus · [↑][↓] move · [enter] run · [q] quit  ";
     let width = area.width.saturating_sub(hint.len() as u16);
     let mut spans = vec![
         Span::styled(" ◆ ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
         Span::styled("LocalPDF-TUI ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-        Span::styled("v0.4", Style::default().fg(DIM).add_modifier(Modifier::BOLD)),
+        Span::styled("v0.5", Style::default().fg(DIM).add_modifier(Modifier::BOLD)),
     ];
     if app.mode == Mode::AddFile {
         spans.push(Span::styled(
@@ -95,9 +98,14 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
         let empty = Paragraph::new(vec![
             Line::from(Span::styled("  empty", Style::default().fg(DIM))),
             Line::from(Span::styled(
-                "  [a] queue a sample document · [f] add your own file",
+                "  [a] queue a sample document · [f] add your own files",
                 Style::default().fg(DIM),
             )),
+            Line::from(Span::styled(
+                "  [f] accepts ; -separated paths from anywhere in",
+                Style::default().fg(DIM),
+            )),
+            Line::from(Span::styled("  Downloads / Desktop / Documents", Style::default().fg(DIM))),
         ])
         .block(block);
         f.render_widget(empty, area);
@@ -122,7 +130,7 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
             format!("{} file{} · {} KB", app.queue.len(), if app.queue.len() == 1 { "" } else { "s" }, total_kb),
             Style::default().fg(DIM),
         ),
-        Span::styled("   [a] sample · [f] add file", Style::default().fg(DIM)),
+        Span::styled("   [a] sample · [f] add files · [d] remove", Style::default().fg(DIM)),
     ]))
     .style(Style::default().bg(PANEL_BG));
     f.render_widget(footer, split[1]);
@@ -168,12 +176,24 @@ fn render_ops(f: &mut Frame, area: ratatui::layout::Rect, app: &mut App) {
         .highlight_style(Style::default().bg(SEL_BG).fg(Color::White).add_modifier(Modifier::BOLD));
     f.render_widget(list, split[0]);
 
+    // Quit confirmation: a compact dialog in place of the input line.
+    if app.mode == Mode::ConfirmQuit {
+        let dialog = Paragraph::new(Line::from(vec![
+            Span::styled(" ◆ ", Style::default().fg(Color::Rgb(248, 81, 93)).add_modifier(Modifier::BOLD)),
+            Span::styled(" quit? ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            Span::styled("[y] yes · [n] keep working", Style::default().fg(DIM)),
+        ]))
+        .style(Style::default().bg(PANEL_BG));
+        f.render_widget(dialog, split[1]);
+        return;
+    }
+
     // Context input line: label + editable value, active only for ops that
-    // take input (ranges / rotate / free-text / metadata). In add-file mode
-    // the same line becomes the file-path prompt.
+    // take input (ranges / rotate / free-text / metadata / convert). In
+    // add-file mode the same line becomes the file-path prompt.
     let op = app.ops_index;
     let label = if app.mode == Mode::AddFile {
-        "ADD FILE PATH    "
+        "ADD FILE PATHS "
     } else {
         match op {
             1 => "SPLIT RANGES    ",
@@ -182,6 +202,7 @@ fn render_ops(f: &mut Frame, area: ratatui::layout::Rect, app: &mut App) {
             6 => "WATERMARK TEXT  ",
             8 => "METADATA K=V    ",
             9 => "EXTRACT PAGES   ",
+            13 => "CONVERT TARGET  ",
             _ => " CONTEXT        ",
         }
     };
@@ -191,19 +212,21 @@ fn render_ops(f: &mut Frame, area: ratatui::layout::Rect, app: &mut App) {
         match op {
             1 | 4 | 9 => format!("[ {}▏ ]", app.ctx_input),
             ROTATE_INPUT | 6 | 8 => format!("[ {}▏ ]", app.ctx_input),
+            13 => format!("[ {}▏ ]", app.ctx_input),
             _ => "[        ]".to_string(),
         }
     };
     let help = if app.mode == Mode::AddFile {
-        "   workspace-relative or absolute — [enter] add · [esc] cancel"
+        "   ; -separate several · Downloads/Desktop/Documents ok — [enter] add · [esc] cancel"
     } else {
         match op {
-            1 => "   1-based, e.g. 1-3,5 — applied to the highlighted file",
+            1 => "   1-based, e.g. 1-3,5 · or even / odd — applied to the highlighted file",
             ROTATE_INPUT => "   e.g. 1,3:90 — pages and angle for the highlighted file",
-            4 => "   1-based, e.g. 2,4-5 — removes pages from the highlighted file",
+            4 => "   1-based, e.g. 2,4-5 · or even / odd — removes pages from the highlighted file",
             6 => "   stamped diagonally on every page of the highlighted file",
             8 => "   e.g. Title=Q3 Report — one Info key per run",
             9 => "   ranges optional — blank extracts every page",
+            13 => "   type docx · xlsx · html · txt — text-based export of the highlighted file",
             _ => "   no input — [enter] runs on the highlighted file",
         }
     };
@@ -224,24 +247,50 @@ fn render_ops(f: &mut Frame, area: ratatui::layout::Rect, app: &mut App) {
 
 fn render_status(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
     let block = bordered_block(" STATUS LOG ");
-    let lines: Vec<Line> = app
-        .log
-        .iter()
-        .map(|entry| {
-            let (mark, rest) = entry.split_once(' ').unwrap_or((entry, ""));
-            let color = if mark.starts_with('✓') {
-                Color::Green
-            } else if mark.starts_with('✗') {
-                Color::Red
-            } else {
-                ACCENT
-            };
-            Line::from(vec![
-                Span::styled(mark, Style::default().fg(color).add_modifier(Modifier::BOLD)),
-                Span::styled(rest, Style::default().fg(Color::White)),
-            ])
-        })
-        .collect();
+
+    let log_line = |entry: &str| {
+        let (mark, rest) = entry.split_once(' ').unwrap_or((entry, ""));
+        let color = if mark.starts_with('✓') {
+            Color::Green
+        } else if mark.starts_with('✗') {
+            Color::Red
+        } else {
+            ACCENT
+        };
+        // Own the strings so the returned Line outlives the borrow of `entry`.
+        Line::from(vec![
+            Span::styled(mark.to_string(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(rest.to_string(), Style::default().fg(Color::White)),
+        ])
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Live spinner banner while a job is in flight (braille frames advance
+    // from elapsed time — the render pass stays allocation-light).
+    if let Some((label, ms)) = app.job_info() {
+        const FRAMES: [&str; 8] = ["⣾", "⣽", "⣻", "⡿", "⣟", "⣡", "⣀", "⢀"];
+        let frame = FRAMES[(ms / 80) as usize % FRAMES.len()];
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {frame} "),
+                Style::default().fg(Color::Rgb(245, 213, 71)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("running {label}"),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" · {} ms", ms / 1000), Style::default().fg(DIM)),
+        ]));
+        for entry in app.log.iter().take(2) {
+            lines.push(log_line(entry));
+        }
+    } else {
+        for entry in app.log.iter() {
+            lines.push(log_line(entry));
+        }
+    }
+
     let para = Paragraph::new(lines).block(block);
     f.render_widget(para, area);
 }
