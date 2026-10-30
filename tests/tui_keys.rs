@@ -128,19 +128,26 @@ fn add_file_via_keys_queues_real_file() {
     assert_eq!(app.mode, tui::Mode::Normal);
     assert_eq!(app.queue.len(), 2);
 
-    // [esc] cancels the prompt without touching the queue.
+    // Quoted form (a paste habit — quotes around a path with spaces) is
+    // unwrapped, not joined onto the workspace as a relative name.
+    app.handle_key(key(KeyCode::Char('f')));
+    type_str(&mut app, &format!("\"{name}\""));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.queue.len(), 3);
+
+    // [esc] inside the prompt cancels without touching the queue.
     app.handle_key(key(KeyCode::Char('f')));
     type_str(&mut app, &name);
     app.handle_key(key(KeyCode::Esc));
     assert_eq!(app.mode, tui::Mode::Normal);
-    assert_eq!(app.queue.len(), 2);
+    assert_eq!(app.queue.len(), 3);
 
     // A path outside the sandbox is rejected with an error log.
     app.handle_key(key(KeyCode::Char('f')));
     type_str(&mut app, "C:\\Windows\\win.ini");
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.mode, tui::Mode::Normal);
-    assert_eq!(app.queue.len(), 2);
+    assert_eq!(app.queue.len(), 3);
     let last = app.log.iter().last().cloned().unwrap_or_default();
     assert!(last.contains("cannot add"), "last log line was: {last}");
 }

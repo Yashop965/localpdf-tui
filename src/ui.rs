@@ -217,7 +217,7 @@ fn render_ops(f: &mut Frame, area: ratatui::layout::Rect, app: &mut App) {
         }
     };
     let help = if app.mode == Mode::AddFile {
-        "   ; -separate several · Downloads/Desktop/Documents ok — [enter] add · [esc] cancel"
+        "   ; -separate several (quotes ok) · Downloads/Desktop/Documents ok — [enter] add · [esc] cancel"
     } else {
         match op {
             1 => "   1-based, e.g. 1-3,5 · or even / odd — applied to the highlighted file",

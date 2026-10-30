@@ -129,7 +129,7 @@ pub struct App {
 
 impl App {
     pub fn new(engine: Engine) -> Self {
-        let base = engine.root().display().to_string();
+        let base = crate::engine::strip_verbatim_prefix(engine.root());
         let mut app = Self {
             engine,
             queue: Vec::new(),
@@ -217,7 +217,7 @@ impl App {
         self.focus = Panel::Queue;
         self.set_log(
             StatusKind::Info,
-            "add files: type a path (or several, separated by ;) — [enter] add · [esc] cancel",
+            "add files: type a path (or several, separated by ; — quotes ok) — [enter] add · [esc] cancel",
         );
     }
 
@@ -236,6 +236,10 @@ impl App {
         let mut rejected = 0u32;
         for piece in spec.split(';') {
             let piece = piece.trim();
+            // Users often wrap paths in quotes (spaces, shell paste) — the
+            // quotes are not part of the path, and a leading `"` would make
+            // an absolute path look relative.
+            let piece = piece.trim_matches(|c| c == '"' || c == '\'');
             if piece.is_empty() {
                 continue;
             }

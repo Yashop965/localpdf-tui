@@ -285,9 +285,10 @@ fn standard_read_roots() -> Vec<PathBuf> {
 
 /// On Windows, `std::fs::canonicalize` returns verbatim `\\?\`-prefixed
 /// paths while USERPROFILE-derived trusted roots are not prefixed — strip
-/// the prefix so containment checks compare the same forms. Verbatim UNC
-/// paths (`\\?\UNC\share\…`) become `\\share\…`.
-fn strip_verbatim_prefix(p: &Path) -> String {
+/// the prefix so containment checks compare the same form. Verbatim UNC
+/// paths (`\\?\UNC\share\…`) become `\\share\…`. Also used to keep
+/// user-facing displays (TUI banner, JSON errors) free of the prefix.
+pub fn strip_verbatim_prefix(p: &Path) -> String {
     let s = p.as_os_str().to_string_lossy().into_owned();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         return format!("\\\\{rest}");
