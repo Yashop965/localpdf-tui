@@ -1400,10 +1400,10 @@ impl Engine {
     /// is sorted by name so the JSON report is deterministic.
     pub fn batch(&self, input_dir: &Path, op_name: &str, out_dir: &Path) -> AppResult<BatchReport> {
         match op_name {
-            "compress" | "repair" | "pagenum" => {}
+            "compress" | "repair" | "pagenum" | "scrub" => {}
             other => {
                 return Err(AppError::Operation(format!(
-                    "batch op '{other}' is not supported (use compress, repair, or pagenum)"
+                    "batch op '{other}' is not supported (use compress, repair, scrub, or pagenum)"
                 )));
             }
         }
@@ -1422,7 +1422,9 @@ impl Engine {
         let mut processed = 0u32;
         for entry in &entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.to_lowercase().ends_with(".pdf") {
+            let lower = name.to_lowercase();
+            let is_office = lower.ends_with(".docx") || lower.ends_with(".xlsx");
+            if !lower.ends_with(".pdf") && !is_office {
                 continue;
             }
             let source = entry.path();
@@ -1430,7 +1432,8 @@ impl Engine {
             // Batch ops re-save documents; an encrypted source would need a
             // password the batch contract does not carry, so refuse it up
             // front instead of writing a broken file.
-            if let Ok(probe) = Document::load(&source)
+            if !is_office
+                && let Ok(probe) = Document::load(&source)
                 && probe.is_encrypted()
             {
                 results.push(BatchResult {
@@ -1442,10 +1445,18 @@ impl Engine {
                 continue;
             }
             let run = match op_name {
+                "pagenum" if is_office => Err(AppError::Operation(
+                    "pagenum is PDF-only (office documents have no page layer)".into(),
+                )),
+                "scrub" if is_office => self.office_scrub(&source, &dest).map(|_| ()),
+                "compress" if is_office => self.office_compress(&source, &dest, 9).map(|_| ()),
+                "repair" if is_office => self.office_repair(&source, &dest).map(|_| ()),
                 "compress" => self.compress(&source, &dest, 9).map(|_| ()),
                 "repair" => self.repair(&source, &dest).map(|_| ()),
                 "pagenum" => self.page_numbers(&source, &dest).map(|_| ()),
-                _ => unreachable!("validated above"),
+                "scrub" => self.scrub(&source, &dest).map(|_| ()),
+                // op_name was validated to compress|repair|scrub|pagenum above.
+                _ => unreachable!("validated batch op"),
             };
             match run {
                 Ok(()) => {
@@ -1466,7 +1477,9 @@ impl Engine {
             }
         }
         if results.is_empty() {
-            return Err(AppError::Operation("no .pdf files in the input directory".into()));
+            return Err(AppError::Operation(
+                "no .pdf/.docx/.xlsx files in the input directory".into(),
+            ));
         }
 
         Ok(BatchReport {
@@ -1993,14 +2006,14 @@ impl Engine {
     }
 }
 
-/// Escape a label for embedding in a PDF literal string.
-fn escape_pdf_string(s: &str) -> String {
+/// Escape a PDF literal string body (backslashes, parens).
+pub(crate) fn escape_pdf_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
 }
 
 /// Windows `canonicalize` yields verbatim `\\?\...` paths. They are valid,
 /// but ugly in a JSON payload — strip the prefix for report fields.
-fn display_path(p: &Path) -> String {
+pub(crate) fn display_path(p: &Path) -> String {
     let s = p.to_string_lossy().into_owned();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
@@ -2360,7 +2373,7 @@ fn build_xlsx(stem: &str, doc: &lopdf::Document, total_pages: u32, limit: usize)
 }
 
 /// XML escaping for the office builders.
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -2393,7 +2406,7 @@ fn crc32(data: &[u8]) -> u32 {
 /// headers, central directory, end-of-central-directory record. Word and
 /// Excel both accept uncompressed OOXML packages, so no deflate is needed
 /// and no dependency is pulled in.
-fn zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     // Fixed timestamp: 1980-01-01 00:00 — deterministic output.
     const DOS_DATE: u16 = (1 << 9) | (1 << 5) | 1;
     let mut out: Vec<u8> = Vec::new();

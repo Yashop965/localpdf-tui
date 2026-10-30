@@ -1,2 +1,5 @@
 /target
 /*.pdf
+/originals/
+/output/
+/smoke/

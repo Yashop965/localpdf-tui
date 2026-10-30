@@ -7,31 +7,44 @@ fast Rust binary, with two frontends over the same engine:
 - a polished **TUI dashboard** for humans,
 - a deterministic **JSON CLI** for AI agents.
 
-## Features (v0.5)
+## Features (v0.6)
+
+Office files (`.docx` / `.xlsx`) are first-class in the engine: the same code
+auto-detects the format from the file's zip structure and routes each op to the
+right code path. Office ops are exposed through the **agent/JSON CLI** (the
+TUI dashboard drives the PDF path). Page-layer ops (`rotate`, `split`,
+`reorder`, `delete-pages`, `watermark`, `pagenum`) are PDF-only and return a
+clear JSON error on office input.
 
 | Operation | TUI | Agent mode |
 |---|---|---|
 | Merge PDFs | ✓ | `--json --merge a.pdf b.pdf` |
+| Merge DOCX (concatenated) | agent | `--json --merge a.docx b.docx` |
 | Split page ranges (`even` / `odd` keywords too) | ✓ | `--json --split in.pdf --pages 1-3,5` |
-| Compress (orphan drop + Flate) | ✓ | `--json --compress in.pdf [--level 0-9]` |
+| Compress (PDF orphan drop + Flate; office re-zip) | ✓ | `--json --compress in.pdf\|in.docx\|in.xlsx [--level 0-9]` |
 | Rotate pages | ✓ | `--json --rotate in.pdf --pages 1,3-5 --degrees 90` |
 | Reorder pages | ✓ | `--json --reorder in.pdf --order 3,1,2` |
 | Delete pages | ✓ | `--json --delete-pages in.pdf --pages 2,4-5` |
-| Document info | ✓ | `--json --info in.pdf` |
+| Document info | ✓ | `--json --info in.pdf\|in.docx\|in.xlsx` |
 | Text watermark (all pages) | ✓ | `--json --watermark in.pdf --text DRAFT` |
 | Page numbers | ✓ | `--json --pagenum in.pdf` |
-| Edit metadata | ✓ | `--json --set-metadata in.pdf --meta "Title=Q3"` |
-| Extract text | ✓ | `--json --extract-text in.pdf [--pages 1-2]` |
-| Extract images | ✓ | `--json --extract-images in.pdf [--out-dir dir]` |
-| Scrub metadata (/Info + XMP) | ✓ | `--json --scrub in.pdf` |
-| Export bookmarks (TOC) | ✓ | `--json --toc in.pdf` |
+| Edit metadata | ✓ | `--json --set-metadata in.pdf\|in.docx --meta "Title=Q3"` |
+| Extract text | ✓ | `--json --extract-text in.pdf\|in.docx\|in.xlsx` |
+| Extract images | ✓ | `--json --extract-images in.pdf\|in.docx\|in.xlsx` |
+| Scrub metadata (PDF /Info + XMP; office core props) | ✓ | `--json --scrub in.pdf\|in.docx\|in.xlsx` |
+| Export bookmarks (TOC) / office outline | ✓ | `--json --toc in.pdf\|in.docx\|in.xlsx` |
 | Convert text → docx/xlsx/html/txt | ✓ | `--json --to-docx in.pdf` (or `--to-xlsx` / `--to-html` / `--to-txt`) |
+| Convert office → csv / txt / html / pdf | agent | `--json --to-csv in.xlsx` (or `--to-txt` / `--to-html` / `--to-pdf`) |
+| Rearrange / keep / drop xlsx sheets | agent | `--json --sheets in.xlsx --order 3,1,2` (or `--keep` / `--drop`) |
 | Assemble images → PDF | agent | `--json --from-images a.png b.jpg` |
 | Encrypt (AES-128) | agent | `--json --encrypt in.pdf --password pw [--owner-password pw]` |
 | Decrypt | agent | `--json --decrypt in.pdf --password pw` |
-| Repair (xref recovery + clean re-save) | agent | `--json --repair damaged.pdf` |
-| Batch one op over a directory | agent | `--json --batch dir --op compress\|repair\|pagenum [--out-dir d]` |
-| Generate sample PDF | `[a]` key | `engine::generate_sample` (used by tests/demo) |
+| Repair (PDF xref recovery; office re-zip) | agent | `--json --repair damaged.pdf\|in.docx` |
+| Batch one op over a directory | agent | `--json --batch dir --op compress\|repair\|scrub\|pagenum [--out-dir d]` |
+| Generate sample PDF/DOCX/XLSX | `[a]` key | `engine::generate_sample{,_docx,_xlsx}` (tests/demo) |
+
+*TUI column: `✓` = the TUI dashboard runs that op (PDF files). Mixed rows
+show the office variants too — those route through the JSON CLI.*
 
 Every write op first archives the source into `originals/` (deduplicated) and
 lands its result in `output/` — mistakes are always recoverable. `[f]`

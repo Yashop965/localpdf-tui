@@ -4,5 +4,6 @@
 //! integration tests drive the TUI's event loop through this API headlessly.
 pub mod engine;
 pub mod error;
+pub mod office;
 pub mod tui;
 pub mod ui;

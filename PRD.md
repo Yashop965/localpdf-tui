@@ -178,6 +178,17 @@ order (`3,1,2`), text. Invalid input never executes; it flashes in the log.
   Documents — reads only), managed `originals/` + `output/` folders with
   auto-archive before every write, TUI worker jobs (spinner banner, keyboard
   locked to quit keys while grinding) + 31 tests.
+- **M5 — done (2026-10-31, v0.6):** office (OOXML) layer. Hand-rolled
+  docx/xlsx over the `zip` crate (no XML DOM dep): `detect_kind` routes by
+  magic bytes + `[Content_Types].xml`/`mimetype`; ops `info` (structure +
+  core props), `scrub` (core-properties overwrite), `set-metadata`,
+  `extract-text` (docx paragraphs / xlsx shared-strings + cells → CSV),
+  `convert` (office → txt/html/csv/pdf, text reflow via lopdf), `compress`
+  (re-zip at chosen deflate level), `repair` (re-zip with validated
+  structure), `toc` (headings / sheet names), `xlsx sheets keep/drop/order`,
+  `docx merge`. Page-layer ops are PDF-only and return a clear JSON error on
+  office input. Office ops surface in the JSON/agent CLI; the TUI drives the
+  PDF path. 40 lib tests + 4 TUI integration tests, all green.
 
 ## 11. Class demo script (2 minutes)
 

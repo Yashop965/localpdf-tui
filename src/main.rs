@@ -7,7 +7,7 @@
 //!   operation against the sandboxed engine, and prints exactly one
 //!   deterministic JSON document to stdout. The exit code carries status.
 
-use localpdf_tui::{engine, error, tui};
+use localpdf_tui::{engine, error, office, tui};
 
 use clap::Parser;
 use std::path::{Path, PathBuf};
@@ -147,11 +147,31 @@ struct Cli {
     #[arg(long)]
     to_txt: Option<PathBuf>,
 
+    /// Export xlsx cell values to .csv (agent mode; needs an .xlsx source).
+    #[arg(long)]
+    to_csv: Option<PathBuf>,
+
+    /// Export office content to .pdf (agent mode; text reflow via lopdf).
+    #[arg(long)]
+    to_pdf: Option<PathBuf>,
+
+    /// Source .xlsx for sheet surgery (agent mode; pairs with --keep / --drop / --order).
+    #[arg(long)]
+    sheets: Option<PathBuf>,
+
+    /// 1-based sheet indexes to keep with --sheets (e.g. `1,3`).
+    #[arg(long)]
+    keep: Option<String>,
+
+    /// 1-based sheet indexes to drop with --sheets (e.g. `2,4`).
+    #[arg(long)]
+    drop: Option<String>,
+
     /// Directory of PDFs to run --op over, in sorted name order (agent mode).
     #[arg(long)]
     batch: Option<PathBuf>,
 
-    /// Operation for --batch: compress | repair | pagenum.
+    /// Operation for --batch: compress | repair | scrub | pagenum.
     #[arg(long)]
     op: Option<String>,
 
@@ -233,24 +253,101 @@ enum AgentOutcome {
     Scrub(engine::ScrubReport),
     Toc(engine::TocReport),
     Convert(engine::ConvertReport),
+    OfficeInfo(office::OfficeInfoReport),
+    OfficeOp(office::OfficeOpReport),
+}
+
+/// The output extension that matches the source's family (`docx`/`xlsx` for
+/// office packages, else the caller's default).
+fn source_ext(engine: &Engine, source: &Path, fallback: &'static str) -> &'static str {
+    match engine.detect_kind(source) {
+        Ok(office::Format::Docx) => "docx",
+        Ok(office::Format::Xlsx) => "xlsx",
+        _ => fallback,
+    }
+}
+
+/// For ops that only make sense on a page layer: when the source is an
+/// office package, print the JSON error and hand back `Some(exit_code)`.
+fn pdf_only_guard(engine: &Engine, op: &str, source: &Path) -> Option<i32> {
+    if let Ok(kind) = engine.detect_kind(source)
+        && matches!(kind, office::Format::Docx | office::Format::Xlsx)
+    {
+        let k = kind.as_str();
+        return Some(agent_error(
+            op,
+            &format!("'{k}' files have no page layer — use compress, info, scrub, metadata, extract-text, extract-images, toc, convert, or sheets"),
+        ));
+    }
+    None
 }
 
 /// Agent mode: one operation, one JSON document on stdout, status as exit code.
 fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
     let outcome: (&str, Result<AgentOutcome, AppError>) = if !cli.merge.is_empty() {
-        let output = if cli.output.is_some() {
-            Ok(cli.output.clone().unwrap())
+        let kinds: Vec<Result<office::Format, AppError>> =
+            cli.merge.iter().map(|p| engine.detect_kind(p)).collect();
+        let all_docx = !kinds.is_empty()
+            && kinds
+                .iter()
+                .all(|k| matches!(k, Ok(office::Format::Docx)));
+        let all_xlsx = !kinds.is_empty()
+            && kinds
+                .iter()
+                .all(|k| matches!(k, Ok(office::Format::Xlsx)));
+        let has_pdf = kinds.iter().any(|k| matches!(k, Ok(office::Format::Pdf)));
+        let has_office = kinds
+            .iter()
+            .any(|k| matches!(k, Ok(office::Format::Docx) | Ok(office::Format::Xlsx)));
+        if all_docx && !has_pdf {
+            let output = if cli.output.is_some() {
+                Ok(cli.output.clone().unwrap())
+            } else {
+                engine
+                    .prepare_workdirs()
+                    .and_then(|_| engine.archive_originals(&cli.merge))
+                    .map(|_| engine.output_dir().join("merged.docx"))
+            };
+            (
+                "merge",
+                output
+                    .and_then(|out| engine.docx_merge(&cli.merge, &out))
+                    .map(AgentOutcome::OfficeOp),
+            )
+        } else if all_xlsx && !has_pdf {
+            (
+                "merge",
+                Err(AppError::Operation(
+                    "xlsx merge is not supported — use --sheets keep/drop/order instead".into(),
+                )),
+            )
+        } else if has_pdf && has_office {
+            (
+                "merge",
+                Err(AppError::Operation(
+                    "cannot merge PDF and office files in one call".into(),
+                )),
+            )
         } else {
-            engine
-                .prepare_workdirs()
-                .and_then(|_| engine.archive_originals(&cli.merge))
-                .map(|_| engine.output_dir().join("merged.pdf"))
-        };
-        (
-            "merge",
-            output.and_then(|out| engine.merge(&cli.merge, &out)).map(AgentOutcome::Op),
-        )
+            let output = if cli.output.is_some() {
+                Ok(cli.output.clone().unwrap())
+            } else {
+                engine
+                    .prepare_workdirs()
+                    .and_then(|_| engine.archive_originals(&cli.merge))
+                    .map(|_| engine.output_dir().join("merged.pdf"))
+            };
+            (
+                "merge",
+                output
+                    .and_then(|out| engine.merge(&cli.merge, &out))
+                    .map(AgentOutcome::Op),
+            )
+        }
     } else if let Some(source) = &cli.rotate {
+        if let Some(code) = pdf_only_guard(engine, "rotate", source) {
+            return code;
+        }
         let output = managed_default(cli, engine, source, "rotated", "pdf");
         match (&cli.pages, cli.degrees) {
             (Some(spec), Some(degrees)) => (
@@ -267,20 +364,43 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
             ),
         }
     } else if let Some(source) = &cli.reorder {
-        let output = managed_default(cli, engine, source, "reordered", "pdf");
-        match &cli.order {
-            Some(order) => (
+        let output = managed_default(
+            cli,
+            engine,
+            source,
+            "reordered",
+            source_ext(engine, source, "pdf"),
+        );
+        match (engine.detect_kind(source), &cli.order) {
+            (Ok(office::Format::Xlsx), Some(order)) => (
+                "reorder",
+                output
+                    .and_then(|out| engine.xlsx_sheets_op(source, "order", order, &out))
+                    .map(AgentOutcome::OfficeOp),
+            ),
+            (Ok(office::Format::Docx), _) => (
+                "reorder",
+                Err(AppError::Operation(
+                    "'docx' files have no sheet layer — use --merge for Word documents".into(),
+                )),
+            ),
+            (_, Some(order)) => (
                 "reorder",
                 output
                     .and_then(|out| engine.reorder(source, order, &out))
                     .map(AgentOutcome::Op),
             ),
-            None => (
+            (_, None) => (
                 "reorder",
-                Err(AppError::Operation("--reorder requires --order <list, e.g. 3,1,2>".into())),
+                Err(AppError::Operation(
+                    "--reorder requires --order <list, e.g. 3,1,2>".into(),
+                )),
             ),
         }
     } else if let Some(source) = &cli.delete_pages {
+        if let Some(code) = pdf_only_guard(engine, "delete-pages", source) {
+            return code;
+        }
         let output = managed_default(cli, engine, source, "trimmed", "pdf");
         match &cli.pages {
             Some(spec) => (
@@ -295,6 +415,9 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
             ),
         }
     } else if let Some(source) = &cli.watermark {
+        if let Some(code) = pdf_only_guard(engine, "watermark", source) {
+            return code;
+        }
         let output = managed_default(cli, engine, source, "watermarked", "pdf");
         match &cli.text {
             Some(t) if !t.trim().is_empty() => (
@@ -309,6 +432,9 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
             ),
         }
     } else if let Some(source) = &cli.pagenum {
+        if let Some(code) = pdf_only_guard(engine, "page-numbers", source) {
+            return code;
+        }
         let output = managed_default(cli, engine, source, "numbered", "pdf");
         (
             "page-numbers",
@@ -317,7 +443,13 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
                 .map(AgentOutcome::Op),
         )
     } else if let Some(source) = &cli.set_metadata {
-        let output = managed_default(cli, engine, source, "meta", "pdf");
+        let output = managed_default(
+            cli,
+            engine,
+            source,
+            "meta",
+            source_ext(engine, source, "pdf"),
+        );
         if cli.meta.is_empty() {
             (
                 "metadata",
@@ -328,14 +460,32 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
         } else {
             (
                 "metadata",
-                metadata_pairs(&cli.meta)
-                    .and_then(|pairs| output.and_then(|out| engine.set_metadata(source, &pairs, &out)))
-                    .map(AgentOutcome::Op),
+                metadata_pairs(&cli.meta).and_then(|pairs| {
+                    match engine.detect_kind(source) {
+                        Ok(office::Format::Docx) | Ok(office::Format::Xlsx) => output
+                            .and_then(|out| engine.office_set_metadata(source, &pairs, &out))
+                            .map(AgentOutcome::OfficeOp),
+                        _ => output
+                            .and_then(|out| engine.set_metadata(source, &pairs, &out))
+                            .map(AgentOutcome::Op),
+                    }
+                }),
             )
         }
     } else if let Some(source) = &cli.extract_text {
         let out: Option<&Path> = cli.output.as_ref().map(PathBuf::as_path);
-        ("extract-text", engine.extract_text(source, cli.pages.as_deref(), out).map(AgentOutcome::ExtractText))
+        match engine.detect_kind(source) {
+            Ok(office::Format::Docx) | Ok(office::Format::Xlsx) => (
+                "extract-text",
+                engine.office_extract_text(source, out).map(AgentOutcome::ExtractText),
+            ),
+            _ => (
+                "extract-text",
+                engine
+                    .extract_text(source, cli.pages.as_deref(), out)
+                    .map(AgentOutcome::ExtractText),
+            ),
+        }
     } else if let Some(source) = &cli.extract_images {
         let out_dir = cli.out_dir.clone().unwrap_or_else(|| {
             PathBuf::from(format!(
@@ -346,7 +496,18 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
                     .unwrap_or("out")
             ))
         });
-        ("extract-images", engine.extract_images(source, &out_dir).map(AgentOutcome::ExtractImages))
+        match engine.detect_kind(source) {
+            Ok(office::Format::Docx) | Ok(office::Format::Xlsx) => (
+                "extract-images",
+                engine
+                    .office_extract_images(source, &out_dir)
+                    .map(AgentOutcome::ExtractImages),
+            ),
+            _ => (
+                "extract-images",
+                engine.extract_images(source, &out_dir).map(AgentOutcome::ExtractImages),
+            ),
+        }
     } else if !cli.from_images.is_empty() {
         let refs: Vec<&Path> = cli.from_images.iter().map(PathBuf::as_path).collect();
         let output = if cli.output.is_some() {
@@ -364,15 +525,32 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
                 .map(AgentOutcome::Op),
         )
     } else if let Some(source) = &cli.compress {
-        let output = managed_default(cli, engine, source, "compressed", "pdf");
+        let output = managed_default(
+            cli,
+            engine,
+            source,
+            "compressed",
+            source_ext(engine, source, "pdf"),
+        );
         let level = cli.level.unwrap_or(9);
-        (
-            "compress",
-            output
-                .and_then(|out| engine.compress(source, &out, level))
-                .map(AgentOutcome::Op),
-        )
+        match engine.detect_kind(source) {
+            Ok(office::Format::Docx) | Ok(office::Format::Xlsx) => (
+                "compress",
+                output
+                    .and_then(|out| engine.office_compress(source, &out, level))
+                    .map(AgentOutcome::OfficeOp),
+            ),
+            _ => (
+                "compress",
+                output
+                    .and_then(|out| engine.compress(source, &out, level))
+                    .map(AgentOutcome::Op),
+            ),
+        }
     } else if let Some(source) = &cli.encrypt {
+        if let Some(code) = pdf_only_guard(engine, "encrypt", source) {
+            return code;
+        }
         let output = managed_default(cli, engine, source, "encrypted", "pdf");
         let user_pw = match &cli.password {
             Some(p) => p.clone(),
@@ -386,6 +564,9 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
                 .map(AgentOutcome::Encrypt),
         )
     } else if let Some(source) = &cli.decrypt {
+        if let Some(code) = pdf_only_guard(engine, "decrypt", source) {
+            return code;
+        }
         let output = managed_default(cli, engine, source, "decrypted", "pdf");
         let pw = match &cli.password {
             Some(p) => p.clone(),
@@ -398,36 +579,102 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
                 .map(AgentOutcome::Encrypt),
         )
     } else if let Some(source) = &cli.repair {
-        let output = managed_default(cli, engine, source, "repaired", "pdf");
-        (
-            "repair",
-            output
-                .and_then(|out| engine.repair(source, &out))
-                .map(AgentOutcome::Repair),
-        )
+        let output = managed_default(
+            cli,
+            engine,
+            source,
+            "repaired",
+            source_ext(engine, source, "pdf"),
+        );
+        match engine.detect_kind(source) {
+            Ok(office::Format::Docx) | Ok(office::Format::Xlsx) => (
+                "repair",
+                output
+                    .and_then(|out| engine.office_repair(source, &out))
+                    .map(AgentOutcome::Repair),
+            ),
+            _ => (
+                "repair",
+                output
+                    .and_then(|out| engine.repair(source, &out))
+                    .map(AgentOutcome::Repair),
+            ),
+        }
     } else if let Some(source) = &cli.scrub {
-        let output = managed_default(cli, engine, source, "scrubbed", "pdf");
-        (
-            "scrub",
-            output
-                .and_then(|out| engine.scrub(source, &out))
-                .map(AgentOutcome::Scrub),
-        )
+        let output = managed_default(
+            cli,
+            engine,
+            source,
+            "scrubbed",
+            source_ext(engine, source, "pdf"),
+        );
+        match engine.detect_kind(source) {
+            Ok(office::Format::Docx) | Ok(office::Format::Xlsx) => (
+                "scrub",
+                output
+                    .and_then(|out| engine.office_scrub(source, &out))
+                    .map(AgentOutcome::Scrub),
+            ),
+            _ => (
+                "scrub",
+                output
+                    .and_then(|out| engine.scrub(source, &out))
+                    .map(AgentOutcome::Scrub),
+            ),
+        }
     } else if let Some(source) = &cli.toc {
-        ("toc", engine.toc(source).map(AgentOutcome::Toc))
+        match engine.detect_kind(source) {
+            Ok(office::Format::Docx) | Ok(office::Format::Xlsx) => (
+                "toc",
+                engine.office_toc(source).map(AgentOutcome::Toc),
+            ),
+            _ => ("toc", engine.toc(source).map(AgentOutcome::Toc)),
+        }
     } else if let Some((source, target)) = convert_target(cli) {
         let explicit = cli.output.clone();
+        match engine.detect_kind(source) {
+            Ok(office::Format::Docx) | Ok(office::Format::Xlsx) => (
+                "convert",
+                engine
+                    .office_convert(source, target, explicit.as_deref())
+                    .map(AgentOutcome::Convert),
+            ),
+            _ => (
+                "convert",
+                engine
+                    .convert(source, target, explicit.as_deref())
+                    .map(AgentOutcome::Convert),
+            ),
+        }
+    } else if let Some(source) = &cli.sheets {
+        let op = if cli.keep.is_some() {
+            "keep"
+        } else if cli.drop.is_some() {
+            "drop"
+        } else {
+            "order"
+        };
+        let spec = match op {
+            "keep" => cli.keep.as_deref(),
+            "drop" => cli.drop.as_deref(),
+            _ => cli.order.as_deref(),
+        }
+        .unwrap_or("");
+        let output = managed_default(cli, engine, source, "sheets", "xlsx");
         (
-            "convert",
-            engine
-                .convert(source, target, explicit.as_deref())
-                .map(AgentOutcome::Convert),
+            "sheets",
+            output
+                .and_then(|out| engine.xlsx_sheets_op(source, op, spec, &out))
+                .map(AgentOutcome::OfficeOp),
         )
     } else if let Some(dir) = &cli.batch {
         let op_name = match &cli.op {
             Some(o) => o.clone(),
             None => {
-                return agent_error("batch", "--batch requires --op <compress|repair|pagenum>")
+                return agent_error(
+                    "batch",
+                    "--batch requires --op <compress|repair|scrub|pagenum>",
+                )
             }
         };
         let out_dir = cli.out_dir.clone().unwrap_or_else(|| {
@@ -438,8 +685,17 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
         });
         ("batch", engine.batch(dir, &op_name, &out_dir).map(AgentOutcome::Batch))
     } else if let Some(source) = &cli.info {
-        ("info", engine.info(source).map(AgentOutcome::Info))
+        match engine.detect_kind(source) {
+            Ok(office::Format::Docx) | Ok(office::Format::Xlsx) => (
+                "info",
+                engine.office_info(source).map(AgentOutcome::OfficeInfo),
+            ),
+            _ => ("info", engine.info(source).map(AgentOutcome::Info)),
+        }
     } else if let (Some(source), Some(spec)) = (&cli.split, &cli.pages) {
+        if let Some(code) = pdf_only_guard(engine, "split", source) {
+            return code;
+        }
         let output = default_output(cli, "split.pdf");
         ("split", split_with_spec(engine, source, spec, &output).map(AgentOutcome::Op))
     } else if cli.split.is_some() {
@@ -454,8 +710,12 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
              | --set-metadata <file> --meta K=V… | --extract-text <file> [--pages r] [--output f] \
              | --extract-images <file> [--out-dir d] | --from-images <img…> [--output f] \
              | --encrypt <file> --password <pw> [--owner-password <pw>] | --decrypt <file> --password <pw> \
-             | --repair <file> | --batch <dir> --op compress|repair|pagenum [--out-dir d] \
-             (all may take --workspace <dir>)",
+             | --repair <file> | --scrub <file> | --toc <file> \
+             | --to-docx|--to-xlsx|--to-html|--to-txt|--to-csv <file> \
+             | --sheets <file> (--keep 1,3 | --drop 2,4 | --order 3,1,2) \
+             | --batch <dir> --op compress|repair|scrub|pagenum [--out-dir d] \
+             (docx/xlsx sources auto-route: info/scrub/metadata/extract/compress/repair/toc/convert; \
+             all may take --workspace <dir>)",
         );
     };
 
@@ -474,6 +734,8 @@ fn run_agent(cli: &Cli, engine: &Engine) -> i32 {
         Ok(AgentOutcome::Convert(report)) => print_json(&report),
         Ok(AgentOutcome::Repair(report)) => print_json(&report),
         Ok(AgentOutcome::Batch(report)) => print_json(&report),
+        Ok(AgentOutcome::OfficeInfo(report)) => print_json(&report),
+        Ok(AgentOutcome::OfficeOp(report)) => print_json(&report),
         Err(e) => agent_error(operation, &e.to_string()),
     }
 }
@@ -543,11 +805,15 @@ fn convert_target(cli: &Cli) -> Option<(&Path, &'static str)> {
         cli.to_xlsx.as_deref(),
         cli.to_html.as_deref(),
         cli.to_txt.as_deref(),
+        cli.to_csv.as_deref(),
+        cli.to_pdf.as_deref(),
     ) {
-        (Some(s), _, _, _) => Some((s, "docx")),
-        (None, Some(s), _, _) => Some((s, "xlsx")),
-        (None, None, Some(s), _) => Some((s, "html")),
-        (None, None, None, Some(s)) => Some((s, "txt")),
+        (Some(s), _, _, _, _, _) => Some((s, "docx")),
+        (None, Some(s), _, _, _, _) => Some((s, "xlsx")),
+        (None, None, Some(s), _, _, _) => Some((s, "html")),
+        (None, None, None, Some(s), _, _) => Some((s, "txt")),
+        (None, None, None, None, Some(s), _) => Some((s, "csv")),
+        (None, None, None, None, None, Some(s)) => Some((s, "pdf")),
         _ => None,
     }
 }
