@@ -837,6 +837,15 @@ impl Engine {
         if drop_part(&mut doc, "docProps/custom.xml") {
             removed.push("custom-properties");
         }
+        // app.xml carries Application / Company / "last printed" / total
+        // editing time — replace with an empty shell (Word/Excel rebuild it).
+        if doc.has("docProps/app.xml") {
+            doc.parts.insert(
+                "docProps/app.xml".into(),
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"></Properties>"#.to_vec(),
+            );
+            removed.push("app-properties");
+        }
         let (written, parts) = self.save_office(&doc, output, 9)?;
         Ok(ScrubReport {
             status: "success",
@@ -1177,12 +1186,17 @@ impl Engine {
         doc.parts.insert("xl/workbook.xml".into(), new_wb.into_bytes());
 
         // 2. workbook rels: keep non-worksheet rels + kept sheets' rels.
+        // When sheets are dropped, the calcChain rel goes too (Excel
+        // rebuilds the chain on open; a stale one triggers a repair prompt).
         let rels = doc
             .part_text("xl/_rels/workbook.xml.rels")
             .unwrap_or("")
             .to_string();
         let new_rels = filter_tags(&rels, "Relationship", |a| {
             let typ = attr(&a, "Type").unwrap_or_default();
+            if typ.ends_with("/calcChain") && !drop_parts.is_empty() {
+                return false;
+            }
             if !typ.contains("worksheet") {
                 return true;
             }
@@ -1191,7 +1205,8 @@ impl Engine {
         doc.parts
             .insert("xl/_rels/workbook.xml.rels".into(), new_rels.into_bytes());
 
-        // 3. [Content_Types].xml: drop the Overrides for removed sheets.
+        // 3. [Content_Types].xml: drop the Overrides for removed sheets
+        // (and calcChain's, when sheets were dropped).
         if !drop_parts.is_empty() {
             let ct = doc.part_text("[Content_Types].xml").unwrap_or("").to_string();
             let mut rebuilt = ct;
@@ -1202,12 +1217,20 @@ impl Engine {
                         .unwrap_or(true)
                 });
             }
+            rebuilt = filter_tags(&rebuilt, "Override", |a| {
+                attr(&a, "PartName")
+                    .map(|v| v.trim_end_matches('/') != "/xl/calcChain.xml")
+                    .unwrap_or(true)
+            });
             doc.parts.insert("[Content_Types].xml".into(), rebuilt.into_bytes());
         }
 
-        // 4. drop the removed sheet parts themselves.
+        // 4. drop the removed sheet parts themselves (+ calcChain).
         for p in &drop_parts {
             doc.parts.remove(p);
+        }
+        if !drop_parts.is_empty() {
+            doc.parts.remove("xl/calcChain.xml");
         }
 
         let (written, _parts) = self.save_office(&doc, output, 9)?;
@@ -1474,6 +1497,43 @@ fn ensure_core_wired(doc: &mut OfficeDoc) {
     }
 }
 
+/// Guarantee that `base` contains the src media part named `rel`
+/// (`"media/image1.png"` style) with exactly the source's bytes:
+/// reuses an identical part, or copies under a collision-free name.
+/// Returns the part name the relationship target should use.
+fn ensure_media_part(base: &mut OfficeDoc, src: &OfficeDoc, rel: &str) -> String {
+    // `rel` is the filename within `word/media/` (the target is
+    // `media/<rel>` relative to the document part).
+    let part = format!("word/media/{rel}");
+    let Some(data) = src.parts.get(&part) else {
+        return rel.to_string(); // external or missing: keep the name as-is
+    };
+    if base
+        .part(&part)
+        .map(|b| b == data)
+        .unwrap_or(false)
+    {
+        return rel.to_string(); // identical content already in base
+    }
+    let (stem, ext) = match rel.rfind('.') {
+        Some(i) if i > 0 => (&rel[..i], &rel[i..]),
+        _ => (rel, ""),
+    };
+    let mut n = 1u32;
+    loop {
+        let cand = format!("{stem}_{n}{ext}");
+        let cand_part = format!("word/media/{cand}");
+        match base.part(&cand_part) {
+            None => {
+                base.parts.insert(cand_part, data.clone());
+                return cand;
+            }
+            Some(b) if b == data => return cand,
+            Some(_) => n += 1,
+        }
+    }
+}
+
 /// Append `src`'s body into `base`, copying media and remapping the
 /// relationship ids so image/link references keep working.
 fn merge_doc_into(base: &mut OfficeDoc, src: &OfficeDoc) -> AppResult<()> {
@@ -1508,16 +1568,27 @@ fn merge_doc_into(base: &mut OfficeDoc, src: &OfficeDoc) -> AppResult<()> {
         seq += 1;
         let new_id = format!("rId{}", base_max + seq);
         map.insert(id.clone(), new_id.clone());
-        // Copy the media part when the target is an embedded file.
-        if let Some(rel) = target.strip_prefix("media/") {
-            let part = format!("word/{rel}");
-            if !base.has(&part) {
-                if let Some(data) = src.parts.get(&part) {
-                    base.parts.insert(part.clone(), data.clone());
+        // Copy the media part when the target is an embedded file. On a
+        // name collision with different content, copy under a fresh part
+        // name so the source's image never silently resolves to the
+        // base document's same-named file.
+        let (final_target, copied) = match target.strip_prefix("media/") {
+            Some(rel) => {
+                let name = ensure_media_part(base, src, rel);
+                if name == rel {
+                    (target.clone(), false)
+                } else {
+                    (format!("media/{name}"), true)
                 }
             }
+            None => (target.clone(), false),
+        };
+        let mut new_tag = tag.replace(&format!(r#"Id="{id}""#), &format!(r#"Id="{new_id}""#));
+        if copied {
+            new_tag = new_tag
+                .replace(&format!(r#"Target="{target}""#), &format!(r#"Target="{final_target}""#));
         }
-        new_rel_tags.push(tag.replace(&format!(r#"Id="{id}""#), &format!(r#"Id="{new_id}""#)));
+        new_rel_tags.push(new_tag);
     }
     if !map.is_empty() {
         body = remap_rids(&body, &map);
@@ -1897,5 +1968,127 @@ mod tests {
         let out = remap_rids(xml, &map);
         assert!(out.contains(r#"r:embed="rId42""#));
         assert!(out.contains(r#"r:id="rId7""#)); // unmapped stays
+    }
+
+    /// Real Excel files carry `xl/calcChain.xml`; dropping sheets must
+    /// remove it (part + Override + Relationship) or Excel offers to
+    /// "repair" the workbook on open.
+    #[test]
+    fn xlsx_drop_sheet_removes_calc_chain() {
+        let e = engine("dropcc");
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "[Content_Types].xml".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/workbook.xml".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/></sheets></workbook>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/_rels/workbook.xml.rels".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/></Relationships>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/worksheets/sheet1.xml".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/worksheets/sheet2.xml".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData></worksheet>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/calcChain.xml".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="A1" i="1"/></calcChain>"#.to_vec(),
+        );
+        let entries: Vec<(String, Vec<u8>)> = parts.into_iter().collect();
+        let src = e.resolve_destination(Path::new("in.xlsx")).unwrap();
+        fs::write(&src, zip_store(&entries)).unwrap();
+        let out = e.resolve_destination(Path::new("out.xlsx")).unwrap();
+        e.xlsx_sheets_op(&src, "drop", "2", &out).unwrap();
+        let (doc, _) = e.open_office(&out).unwrap();
+        assert!(!doc.has("xl/calcChain.xml"), "calcChain part must go");
+        assert!(doc.part_text("xl/_rels/workbook.xml.rels").unwrap().contains("worksheet"));
+        assert!(!doc.part_text("xl/_rels/workbook.xml.rels").unwrap().contains("calcChain"));
+        assert!(!doc.part_text("[Content_Types].xml").unwrap().contains("calcChain"));
+        assert!(doc.part_text("xl/worksheets/sheet1.xml").is_some(), "kept sheet stays");
+    }
+
+    /// When base and src docx both embed `media/image1.png` with different
+    /// bytes, the merge must copy the src image under a fresh part name and
+    /// repoint the relationship — never silently reuse the base's file.
+    #[test]
+    fn docx_merge_media_collision_copies_renamed() {
+        let e = engine("mergemedia");
+        let mk = |name: &str, png_bytes: u8, rid: &str| {
+            let mut parts = BTreeMap::new();
+            parts.insert(
+                "[Content_Types].xml".to_string(),
+                br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_vec(),
+            );
+            let doc = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><a:blip r:embed="{rid}"/></w:drawing></w:r></w:p></w:body></w:document>"#
+            );
+            parts.insert("word/document.xml".to_string(), doc.into_bytes());
+            parts.insert(
+                "word/_rels/document.xml.rels".to_string(),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#
+                )
+                .into_bytes(),
+            );
+            parts.insert("word/media/image1.png".to_string(), vec![png_bytes; 4]);
+            let entries: Vec<(String, Vec<u8>)> = parts.into_iter().collect();
+            let p = e.resolve_destination(Path::new(name)).unwrap();
+            fs::write(&p, zip_store(&entries)).unwrap();
+            p
+        };
+        let a = mk("a.docx", 0xAA, "rId5");
+        let b = mk("b.docx", 0xBB, "rId5");
+        let out = e.resolve_destination(Path::new("merged.docx")).unwrap();
+        e.docx_merge(&[a.clone(), b], &out).unwrap();
+        let (doc, _) = e.open_office(&out).unwrap();
+        // base's original image is untouched
+        assert_eq!(doc.part("word/media/image1.png").unwrap(), &vec![0xAA; 4]);
+        // src's image was copied under a fresh name
+        assert_eq!(doc.part("word/media/image1_1.png").unwrap(), &vec![0xBB; 4]);
+        // the appended document references the copy, not the base's file
+        let rels = doc.part_text("word/_rels/document.xml.rels").unwrap();
+        assert!(rels.contains(r#"Target="media/image1_1.png""#));
+    }
+
+    /// `scrub` must clear `docProps/app.xml` (Application / Company /
+    /// last-printed / total-editing-time) — not just core.xml.
+    #[test]
+    fn office_scrub_clears_app_xml() {
+        let e = engine("scrubapp");
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "[Content_Types].xml".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#.to_vec(),
+        );
+        parts.insert(
+            "word/document.xml".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>hi</w:t></w:r></w:p></w:body></w:document>"#.to_vec(),
+        );
+        parts.insert(
+            "docProps/core.xml".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"><dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">T</dc:title><dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">Me</dc:creator></cp:coreProperties>"#.to_vec(),
+        );
+        parts.insert(
+            "docProps/app.xml".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Microsoft Office Word</Application><Company>ACME Corp</Company><TotalTime>99</TotalTime><LastPrinted>2024-01-01T00:00:00Z</LastPrinted></Properties>"#.to_vec(),
+        );
+        let entries: Vec<(String, Vec<u8>)> = parts.into_iter().collect();
+        let src = e.resolve_destination(Path::new("a.docx")).unwrap();
+        fs::write(&src, zip_store(&entries)).unwrap();
+        let out = e.resolve_destination(Path::new("clean.docx")).unwrap();
+        let report = e.office_scrub(&src, &out).unwrap();
+        let (doc, _) = e.open_office(&out).unwrap();
+        let app = doc.part_text("docProps/app.xml").unwrap();
+        assert!(!app.contains("ACME"));
+        assert!(!app.contains("LastPrinted"));
+        assert!(app.contains("<Properties"));
+        assert!(report.removed.iter().any(|r| r.contains("app")));
     }
 }
